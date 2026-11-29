@@ -340,10 +340,61 @@ void Draw::release() {
     original = nullptr; bitmap = nullptr; dc = nullptr; pixels = nullptr; w = h = 0;
     pixelsNeedUpload = true;
 }
+bool Draw::ensureTarget() {
+    if (target && brush) return true;
+    if (!factory) return false;
+    images.clear();
+    gradientBrushes.clear();
+    rimBrushes.clear();
+    drop(layer);
+    drop(brush);
+    drop(target);
+    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    if (FAILED(factory->CreateDCRenderTarget(&props, &target)) ||
+        FAILED(target->CreateSolidColorBrush(D2D1::ColorF(0), &brush))) {
+        drop(brush);
+        drop(target);
+        return false;
+    }
+    target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    if (textParams) target->SetTextRenderingParams(textParams);
+    return true;
+}
+void Draw::warmTarget() {
+    if (!ensureTarget() || dc) return;
+    dc = CreateCompatibleDC(nullptr);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = 2;
+    info.bmiHeader.biHeight = -2;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (!dc || !bitmap) { release(); return; }
+    original = SelectObject(dc, bitmap);
+    w = 2; h = 2;
+    RECT rect{0, 0, 2, 2};
+    if (SUCCEEDED(target->BindDC(dc, &rect))) {
+        target->BeginDraw();
+        target->Clear(D2D1::ColorF(0, 0.f));
+        target->FillRoundedRectangle(D2D1::RoundedRect({0.f, 0.f, 2.f, 2.f}, 1.f, 1.f), brush);
+        if (gLogoVGeo) target->FillGeometry(gLogoVGeo, brush);
+        if (textFormats[Body]) target->DrawText(L"V", 1, textFormats[Body], D2D1::RectF(0.f, 0.f, 2.f, 2.f), brush);
+        target->EndDraw();
+    }
+    pixelsNeedUpload = true;
+}
 bool Draw::begin(HWND hwnd, int pixelWidth, int pixelHeight, float factor) {
     if (pixelWidth <= 0 || pixelHeight <= 0) return false;
-    if (w != pixelWidth || h != pixelHeight || !target) {
-        release();
+    if (!ensureTarget()) return false;
+    if (w != pixelWidth || h != pixelHeight || !dc || !bitmap) {
+        if (original && dc) SelectObject(dc, original);
+        if (bitmap) DeleteObject(bitmap);
+        if (dc) DeleteDC(dc);
+        original = nullptr; bitmap = nullptr; dc = nullptr; pixels = nullptr; w = h = 0;
+
         dc = CreateCompatibleDC(nullptr);
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -356,16 +407,21 @@ bool Draw::begin(HWND hwnd, int pixelWidth, int pixelHeight, float factor) {
         if (!dc || !bitmap) { release(); return false; }
         original = SelectObject(dc, bitmap);
         w = pixelWidth; h = pixelHeight;
-        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
         RECT rect{0, 0, w, h};
-        if (FAILED(factory->CreateDCRenderTarget(&props, &target)) || FAILED(target->BindDC(dc, &rect)) ||
-            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(0), &brush))) {
-            release();
-            return false;
+        if (FAILED(target->BindDC(dc, &rect))) {
+            // Device-lost recovery: drop & recreate target once and rebind to the fresh DIBSection.
+            images.clear();
+            gradientBrushes.clear();
+            rimBrushes.clear();
+            drop(layer);
+            drop(brush);
+            drop(target);
+            if (!ensureTarget() || FAILED(target->BindDC(dc, &rect))) {
+                release();
+                return false;
+            }
         }
-        target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        if (textParams) target->SetTextRenderingParams(textParams);
+        pixelsNeedUpload = true;
     }
     if (window != hwnd) {
         window = hwnd;
@@ -1133,16 +1189,8 @@ void Draw::icon(Glyph glyph, Box b, Color c) {
 }
 
 namespace {
-struct GdiPlusLifetime {
-    ~GdiPlusLifetime() {
-        if (Draw::token) GdiplusShutdown(Draw::token);
-    }
-};
-
-// The executable-wide bitmap caches must be destroyed before GDI+ shuts down.
-#pragma warning(push)
-#pragma warning(disable: 4073)
-#pragma init_seg(lib)
-GdiPlusLifetime gGdiPlusLifetime;
-#pragma warning(pop)
+// Intentionally do NOT call GdiplusShutdown() from an atexit() static destructor:
+// detached background icon/thumbnail threads may still hold Gdiplus::Bitmap objects during
+// process teardown, and GdiplusShutdown() can deadlock or stall exit for 2+ seconds.
+// Windows reclaims all process GDI+ memory/handles atomically on process exit.
 }

@@ -18,7 +18,9 @@
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <cmath>
+#include <condition_variable>
 #include <cwctype>
+#include <deque>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -28,6 +30,112 @@
 #include "dock.h"
 
 using Microsoft::WRL::ComPtr;
+
+namespace {
+struct BgLane {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> queue;
+    std::atomic<bool> stopping{false};
+    bool started = false;
+
+    void start(int threads) {
+        std::lock_guard lk(mu);
+        if (started) return;
+        started = true;
+        stopping.store(false, std::memory_order_release);
+        for (int i = 0; i < threads; ++i) {
+            std::thread([this] {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                for (;;) {
+                    std::function<void()> job;
+                    {
+                        std::unique_lock lock(mu);
+                        cv.wait(lock, [this] {
+                            return stopping.load(std::memory_order_acquire) || !queue.empty();
+                        });
+                        if (stopping.load(std::memory_order_acquire)) return;
+                        job = std::move(queue.front());
+                        queue.pop_front();
+                    }
+                    try {
+                        if (job) job();
+                    } catch (...) {}
+                }
+            }).detach();
+        }
+    }
+
+    void post(std::function<void()> task) {
+        if (!task || stopping.load(std::memory_order_acquire)) return;
+        {
+            std::lock_guard lk(mu);
+            if (stopping.load(std::memory_order_acquire)) return;
+            if (!started) {
+                started = true;
+                for (int i = 0; i < 4; ++i) {
+                    std::thread([this] {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        for (;;) {
+                            std::function<void()> job;
+                            {
+                                std::unique_lock lock(mu);
+                                cv.wait(lock, [this] {
+                                    return stopping.load(std::memory_order_acquire) || !queue.empty();
+                                });
+                                if (stopping.load(std::memory_order_acquire)) return;
+                                job = std::move(queue.front());
+                                queue.pop_front();
+                            }
+                            try { if (job) job(); } catch (...) {}
+                        }
+                    }).detach();
+                }
+            }
+            if (queue.size() < 256) queue.push_back(std::move(task));
+        }
+        cv.notify_one();
+    }
+
+    void stop() {
+        {
+            std::lock_guard lk(mu);
+            stopping.store(true, std::memory_order_release);
+            queue.clear();
+        }
+        cv.notify_all();
+    }
+};
+
+struct VetraBgPool {
+    BgLane fast;
+    BgLane slow;
+};
+
+VetraBgPool& bgPool() {
+    // Immortal heap singleton so process exit never blocks or destroys mutexes held by background workers.
+    static auto* pool = new VetraBgPool();
+    return *pool;
+}
+}
+
+void initBgPool() {
+    auto& p = bgPool();
+    p.fast.start(4);
+    p.slow.start(8);
+}
+
+void stopBgPool() {
+    auto& p = bgPool();
+    p.fast.stop();
+    p.slow.stop();
+}
+
+void postBgTask(std::function<void()> task, bool slowLane) {
+    auto& p = bgPool();
+    if (slowLane) p.slow.post(std::move(task));
+    else p.fast.post(std::move(task));
+}
 
 Text durationText(ULONGLONG seconds) {
     Text tail = two(static_cast<int>(seconds / 60 % 60)) + L":" + two(static_cast<int>(seconds % 60));
@@ -185,7 +293,7 @@ winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession pickMe
 
 void Dock::queryMedia() {
     if (extra.mediaRequest.valid()) return;
-    extra.mediaRequest = std::async(std::launch::async, [previous = extra.media] {
+    extra.mediaRequest = launchSlowAsync([previous = extra.media] {
         using namespace winrt::Windows::Media::Control;
         using namespace winrt::Windows::Storage::Streams;
         MediaState state;
@@ -268,7 +376,7 @@ void Dock::media(WORD vk) {
         if (panel && (page == Quick || page == Media)) paintSheet();
     }
     extra.mediaRefreshAt = GetTickCount64() + 260;
-    extra.mediaActionRequest = std::async(std::launch::async, [vk]() -> bool {
+    extra.mediaActionRequest = launchSlowAsync([vk]() -> bool {
         using namespace winrt::Windows::Media::Control;
         bool handled = false;
         bool inited = false;
@@ -592,7 +700,7 @@ void Dock::requestWindowIcons() {
     const HWND notify = hwnd;
     const auto stop = extra.proStop;
     try {
-        extra.windowIconsRequest = std::async(std::launch::async, [batch = std::move(batch), stop, notify] {
+        extra.windowIconsRequest = launchAsync([batch = std::move(batch), stop, notify] {
             const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             std::vector<WindowIconResult> icons;
             icons.reserve(batch.size());
@@ -818,10 +926,10 @@ void Dock::activateWindow(HWND target, bool toggleMinimize) {
     }
     scheduleWindowSync();
 }
-static void networkSample(ExtraWidgets& e, ULONGLONG stamp) {
-    if (e.netAt && stamp - e.netAt < 1100) return;
+static ExtraWidgets::NetThroughputSample readNetThroughputSync() {
+    ExtraWidgets::NetThroughputSample sample{};
     MIB_IF_TABLE2* table{};
-    if (GetIfTable2(&table) != NO_ERROR) { e.networkReady = false; e.netAt = 0; return; }
+    if (GetIfTable2(&table) != NO_ERROR || !table) return sample;
     ULONGLONG received = 0, sent = 0;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const auto& item = table->Table[i];
@@ -830,14 +938,22 @@ static void networkSample(ExtraWidgets& e, ULONGLONG stamp) {
         received += item.InOctets; sent += item.OutOctets;
     }
     FreeMibTable(table);
-    if (e.netAt && stamp > e.netAt && received >= e.in && sent >= e.out) {
-        std::rotate(e.download.begin(), e.download.begin() + 1, e.download.end());
-        std::rotate(e.upload.begin(), e.upload.begin() + 1, e.upload.end());
-        e.download.back() = (received - e.in) * 1000 / (stamp - e.netAt);
-        e.upload.back() = (sent - e.out) * 1000 / (stamp - e.netAt);
-        e.networkReady = true;
-    } else e.networkReady = false;
-    e.in = received; e.out = sent; e.netAt = stamp;
+    sample.in = received;
+    sample.out = sent;
+    sample.stamp = GetTickCount64();
+    sample.ok = true;
+    return sample;
+}
+static void requestNetworkThroughput(ExtraWidgets& e, ULONGLONG stamp, HWND notify, const std::shared_ptr<std::atomic<bool>>& stop) {
+    if ((e.netAt && stamp - e.netAt < 1100) || e.netThroughputRequest.valid()) return;
+    try {
+        e.netThroughputRequest = launchAsync([notify, stop]() {
+            if (stop && stop->load()) return ExtraWidgets::NetThroughputSample{};
+            auto sample = readNetThroughputSync();
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return sample;
+        });
+    } catch (const std::exception&) {}
 }
 namespace {
 ComPtr<IMMDeviceEnumerator> gAudioEnum;
@@ -864,7 +980,7 @@ IAudioEndpointVolume* cachedAudioEndpoint(bool forceCheck) {
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&gAudioEnum))))
             return nullptr;
     }
-    if (!gAudioEndpoint || forceCheck || nowTick - gAudioCheckedAt >= 3000) {
+    if (!gAudioEndpoint || forceCheck || nowTick - gAudioCheckedAt >= 8000) {
         gAudioCheckedAt = nowTick;
         ComPtr<IMMDevice> device;
         if (FAILED(gAudioEnum->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) || !device) {
@@ -1017,20 +1133,17 @@ void Dock::sampleMicrophone(bool toggle, bool refresh) {
     const auto stamp = GetTickCount64();
     if (!toggle && !refresh && extra.lastMicPollAt && stamp - extra.lastMicPollAt < 2000) return;
     extra.lastMicPollAt = stamp;
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
     try {
-        std::packaged_task<MicrophoneState()> task([toggle] {
+        extra.micRequest = launchAsync([toggle, notify, stop]() -> MicrophoneState {
+            if (stop && stop->load()) return MicrophoneState{};
             if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return MicrophoneState{};
             struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
-            return readMicrophone(toggle);
+            auto state = readMicrophone(toggle);
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return state;
         });
-        auto result = task.get_future();
-        const HWND notify = hwnd;
-        const auto stop = extra.proStop;
-        std::thread([task = std::move(task), notify, stop]() mutable {
-            task();
-            if (!stop || !stop->load()) PostMessageW(notify, AsyncWake, 0, 0);
-        }).detach();
-        extra.micRequest = std::move(result);
     } catch (const std::exception&) {}
 }
 
@@ -1055,86 +1168,105 @@ bool Dock::pollMicrophone() {
 }
 
 void Dock::sampleNetworkFast() {
-    MIB_IF_TABLE2* table{};
-    if (GetIfTable2(&table) != NO_ERROR || !table) return;
-    bool eth = false, wifi = false;
-    for (ULONG i = 0; i < table->NumEntries; ++i) {
-        const auto& item = table->Table[i];
-        if (item.OperStatus != IfOperStatusUp ||
-            item.MediaConnectState != MediaConnectStateConnected ||
-            !item.InterfaceAndOperStatusFlags.HardwareInterface ||
-            item.Type == IF_TYPE_SOFTWARE_LOOPBACK || item.Type == IF_TYPE_TUNNEL ||
-            item.PhysicalMediumType == NdisPhysicalMediumBluetooth)
-            continue;
-        if (item.Type == IF_TYPE_ETHERNET_CSMACD) eth = true;
-        else if (item.Type == IF_TYPE_IEEE80211) wifi = true;
-    }
-    FreeMibTable(table);
-    extra.netEthernetFast = eth;
-    extra.netWifiFast = wifi;
+    if (extra.netFastRequest.valid()) return;
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
+    try {
+        extra.netFastRequest = launchAsync([notify, stop]() -> ExtraWidgets::NetFastState {
+            ExtraWidgets::NetFastState state{};
+            if (stop && stop->load()) return state;
+            MIB_IF_TABLE2* table{};
+            if (GetIfTable2(&table) != NO_ERROR || !table) return state;
+            for (ULONG i = 0; i < table->NumEntries; ++i) {
+                const auto& item = table->Table[i];
+                if (item.OperStatus != IfOperStatusUp ||
+                    item.MediaConnectState != MediaConnectStateConnected ||
+                    !item.InterfaceAndOperStatusFlags.HardwareInterface ||
+                    item.Type == IF_TYPE_SOFTWARE_LOOPBACK || item.Type == IF_TYPE_TUNNEL ||
+                    item.PhysicalMediumType == NdisPhysicalMediumBluetooth)
+                    continue;
+                if (item.Type == IF_TYPE_ETHERNET_CSMACD) state.eth = true;
+                else if (item.Type == IF_TYPE_IEEE80211) state.wifi = true;
+            }
+            FreeMibTable(table);
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return state;
+        });
+    } catch (const std::exception&) {}
 }
 
 namespace {
 struct LayoutRegCache {
-    std::unordered_map<Text, Text> byKlid;
-    std::unordered_map<WORD, Text> byLayoutId;
-    bool loaded = false;
+    std::unordered_map<uint32_t, Text> resolvedByKey;
 
-    void ensure() {
-        if (loaded) return;
-        loaded = true;
-        HKEY root{};
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts",
-            0, KEY_READ, &root) != ERROR_SUCCESS) return;
+    static Text readLayoutDisplayName(HKEY sub) {
+        wchar_t dispBuf[256]{}, textBuf[256]{};
+        DWORD bytes = sizeof(dispBuf);
+        if (RegGetValueW(sub, nullptr, L"Layout Display Name", RRF_RT_REG_SZ, nullptr, dispBuf, &bytes) == ERROR_SUCCESS && *dispBuf) {
+            wchar_t resolved[256]{};
+            if (SUCCEEDED(SHLoadIndirectString(dispBuf, resolved, ARRAYSIZE(resolved), nullptr)) && *resolved)
+                return resolved;
+        }
+        bytes = sizeof(textBuf);
+        if (RegGetValueW(sub, nullptr, L"Layout Text", RRF_RT_REG_SZ, nullptr, textBuf, &bytes) == ERROR_SUCCESS && *textBuf)
+            return textBuf;
+        return {};
+    }
+
+    static Text lookupDirectKlid(HKEY root, WORD code) {
+        if (!code) return {};
+        wchar_t klid[16]{};
+        swprintf_s(klid, L"0000%04X", code);
+        HKEY sub{};
+        if (RegOpenKeyExW(root, klid, 0, KEY_READ, &sub) != ERROR_SUCCESS) return {};
+        Text name = readLayoutDisplayName(sub);
+        RegCloseKey(sub);
+        return name;
+    }
+
+    static Text lookupByLayoutId(HKEY root, WORD lid) {
+        // Only scans Layout Id strings (pure registry read, zero SHLoadIndirectString) until a single match is found.
         wchar_t subName[64]{};
         for (DWORD idx = 0; ; ++idx) {
             DWORD subLen = ARRAYSIZE(subName);
             if (RegEnumKeyExW(root, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
             HKEY sub{};
             if (RegOpenKeyExW(root, subName, 0, KEY_READ, &sub) != ERROR_SUCCESS) continue;
-            wchar_t dispBuf[256]{}, textBuf[256]{}, idBuf[32]{};
-            DWORD bytes = sizeof(dispBuf);
-            Text name;
-            if (RegGetValueW(sub, nullptr, L"Layout Display Name", RRF_RT_REG_SZ, nullptr, dispBuf, &bytes) == ERROR_SUCCESS && *dispBuf) {
-                wchar_t resolved[256]{};
-                if (SUCCEEDED(SHLoadIndirectString(dispBuf, resolved, ARRAYSIZE(resolved), nullptr)) && *resolved)
-                    name = resolved;
-            }
-            if (name.empty()) {
-                bytes = sizeof(textBuf);
-                if (RegGetValueW(sub, nullptr, L"Layout Text", RRF_RT_REG_SZ, nullptr, textBuf, &bytes) == ERROR_SUCCESS && *textBuf)
-                    name = textBuf;
-            }
-            if (!name.empty()) {
-                Text klid(subName);
-                for (auto& ch : klid) ch = static_cast<wchar_t>(std::towupper(ch));
-                byKlid[klid] = name;
-                bytes = sizeof(idBuf);
-                if (RegGetValueW(sub, nullptr, L"Layout Id", RRF_RT_REG_SZ, nullptr, idBuf, &bytes) == ERROR_SUCCESS && *idBuf) {
-                    const WORD lid = static_cast<WORD>(wcstoul(idBuf, nullptr, 16));
-                    if (lid) byLayoutId[lid] = name;
-                }
+            wchar_t idBuf[32]{};
+            DWORD bytes = sizeof(idBuf);
+            Text found;
+            if (RegGetValueW(sub, nullptr, L"Layout Id", RRF_RT_REG_SZ, nullptr, idBuf, &bytes) == ERROR_SUCCESS && *idBuf) {
+                if (static_cast<WORD>(wcstoul(idBuf, nullptr, 16)) == lid)
+                    found = readLayoutDisplayName(sub);
             }
             RegCloseKey(sub);
+            if (!found.empty()) return found;
         }
-        RegCloseKey(root);
+        return {};
+    }
+
+    Text resolve(LANGID langId, WORD deviceId) {
+        const uint32_t cacheKey = (static_cast<uint32_t>(deviceId) << 16) | static_cast<uint32_t>(langId);
+        if (const auto it = resolvedByKey.find(cacheKey); it != resolvedByKey.end()) return it->second;
+        Text name;
+        HKEY root{};
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts",
+            0, KEY_READ, &root) == ERROR_SUCCESS) {
+            if ((deviceId & 0xF000) == 0xF000) name = lookupByLayoutId(root, deviceId & 0x0FFF);
+            if (name.empty() && deviceId) name = lookupDirectKlid(root, deviceId);
+            if (name.empty()) name = lookupDirectKlid(root, langId);
+            RegCloseKey(root);
+        }
+        if (resolvedByKey.size() > 64) resolvedByKey.clear();
+        resolvedByKey[cacheKey] = name;
+        return name;
     }
 };
 
 LayoutRegCache gLayoutReg;
 
 Text resolveKeyboardLayoutName(LANGID langId, WORD deviceId) {
-    gLayoutReg.ensure();
-    if ((deviceId & 0xF000) == 0xF000) {
-        const WORD lid = deviceId & 0x0FFF;
-        if (auto it = gLayoutReg.byLayoutId.find(lid); it != gLayoutReg.byLayoutId.end()) return it->second;
-    }
-    wchar_t klid[16]{};
-    swprintf_s(klid, L"0000%04X", deviceId ? deviceId : langId);
-    if (auto it = gLayoutReg.byKlid.find(klid); it != gLayoutReg.byKlid.end()) return it->second;
-    swprintf_s(klid, L"0000%04X", langId);
-    if (auto it = gLayoutReg.byKlid.find(klid); it != gLayoutReg.byKlid.end()) return it->second;
-    return {};
+    return gLayoutReg.resolve(langId, deviceId);
 }
 
 Text deriveLayoutSubCode(const Text& layoutName, LANGID langId, WORD deviceId) {
@@ -1544,7 +1676,7 @@ void Dock::refreshNotifications(bool force) {
     const HWND notify = hwnd;
     const auto stop = extra.proStop;
     try {
-        extra.notifRequest = std::async(std::launch::async, [notify, stop] {
+        extra.notifRequest = launchAsync([notify, stop] {
             auto list = readWindowsNotificationsSync();
             if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
             return list;
@@ -1697,6 +1829,45 @@ void Dock::setVolumeLevel(float level, bool instant, bool dragging) {
     paintBar();
     if (panel && (page == Quick || page == Volume)) paintSheet();
 }
+static ExtraWidgets::AudioSample readAudioSampleSync() {
+    ExtraWidgets::AudioSample out{};
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&enumerator))) && enumerator) {
+        ComPtr<IMMDevice> device;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) && device) {
+            out.outputName = endpointName(*device.Get());
+            ComPtr<IAudioEndpointVolume> endpoint;
+            if (SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                reinterpret_cast<void**>(endpoint.GetAddressOf()))) && endpoint) {
+                float level{};
+                BOOL muted{};
+                if (SUCCEEDED(endpoint->GetMasterVolumeLevelScalar(&level)))
+                    out.volume = static_cast<int>(std::lround(level * 100.f));
+                if (SUCCEEDED(endpoint->GetMute(&muted)))
+                    out.muted = muted != FALSE;
+            }
+        }
+    }
+    if (SUCCEEDED(comHr)) CoUninitialize();
+    return out;
+}
+
+void Dock::sampleAudioAsync() {
+    if (!hwnd || extra.audioRequest.valid()) return;
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
+    try {
+        extra.audioRequest = launchAsync([notify, stop]() {
+            if (stop && stop->load()) return ExtraWidgets::AudioSample{};
+            auto sample = readAudioSampleSync();
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return sample;
+        });
+    } catch (const std::exception&) {}
+}
+
 void Dock::sampleExtras(bool immediate) {
     const auto enabled = [&](int id) { return page == id || (shown(id) && !isFoldedWidget(id)); };
     const bool sbMic = statusShown(StatusMic);
@@ -1705,10 +1876,21 @@ void Dock::sampleExtras(bool immediate) {
     const bool sbVol = statusShown(StatusVolume);
     const bool sbBat = statusShown(StatusBattery);
     const auto stamp = GetTickCount64();
-    if (enabled(NetworkWidget)) networkSample(extra, stamp);
+    if (enabled(NetworkWidget)) requestNetworkThroughput(extra, stamp, hwnd, extra.proStop);
     else extra.netAt = 0;
-    if (enabled(Storage) && ((immediate && page == Storage) || !extra.lastDisks || stamp - extra.lastDisks >= 35000)) {
-        extra.disks = localDisks(); extra.lastDisks = stamp;
+    if (enabled(Storage) && !extra.disksRequest.valid() &&
+        ((immediate && page == Storage) || !extra.lastDisks || stamp - extra.lastDisks >= 35000)) {
+        extra.lastDisks = stamp;
+        const HWND notify = hwnd;
+        const auto stop = extra.proStop;
+        try {
+            extra.disksRequest = launchAsync([notify, stop]() {
+                if (stop && stop->load()) return std::vector<Disk>{};
+                auto disks = localDisks();
+                if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+                return disks;
+            });
+        } catch (const std::exception&) {}
     }
     if (enabled(Power) || (sbBat && immediate)) {
         SYSTEM_POWER_STATUS power{};
@@ -1720,17 +1902,7 @@ void Dock::sampleExtras(bool immediate) {
         }
     }
     if ((enabled(Volume) || enabled(MicControl) || page == Quick || sbVol) && !barVolumeDrag && !volumeDrag) {
-        audio(extra, 0, false);
-        if (extra.volume >= 0) {
-            const float sampled = extra.muted ? 0.f : std::clamp(extra.volume / 100.f, 0.f, 1.f);
-            barVolumeTarget = sampled;
-            if (barVolumeLevel < 0.f || !motionEnabled()) barVolumeLevel = sampled;
-            else if (std::abs(barVolumeTarget - barVolumeLevel) >= 0.005f) {
-                barVolumeAnimating = true;
-                barVolumeTickMs = animNowMs();
-                startAnimTimer();
-            }
-        }
+        sampleAudioAsync();
     }
     if (enabled(MicControl) || sbMic) sampleMicrophone(false, immediate && page == MicControl);
     if (sbKey || page == KeyboardLang) sampleKeyboardLayout();
@@ -1915,20 +2087,28 @@ WifiScanResult scanWifiSync(bool doScan, bool includeLists) {
 }
 
 void Dock::refreshWifi(bool scan, bool list) {
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
     if (!list) {
-        const auto quick = scanWifiSync(false, false);
-        extra.wifiConnected = quick.connected;
-        if (quick.connected && !quick.connectedName.empty()) {
-            extra.radios.network = quick.connectedName;
-            extra.radios.adapter = quick.connectedAdapter;
-        }
+        if (extra.wifiQuickRequest.valid()) return;
+        try {
+            extra.wifiQuickRequest = launchAsync([notify, stop]() {
+                if (stop && stop->load()) return WifiScanResult{};
+                auto res = scanWifiSync(false, false);
+                if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+                return res;
+            });
+        } catch (const std::exception&) {}
         return;
     }
     if (extra.wifiRequest.valid()) return;
     extra.wifiScanning = true;
     try {
-        extra.wifiRequest = std::async(std::launch::async, [scan]() {
-            return scanWifiSync(scan, true);
+        extra.wifiRequest = launchSlowAsync([scan, notify, stop]() {
+            if (stop && stop->load()) return WifiScanResult{};
+            auto res = scanWifiSync(scan, true);
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return res;
         });
     } catch (const std::exception&) {
         extra.wifiScanning = false;
@@ -2089,18 +2269,23 @@ bool isNightLightOn() {
     return data[pos + 4] == 0x10 && data[pos + 5] == 0x00;
 }
 
-bool processRunningByName(const wchar_t* exeName) {
+void checkAccessibilityProcesses(AccessibilityState& acc) {
+    const bool needMag = !acc.magnifier;
+    const bool needNar = !acc.narrator;
+    const bool needCap = !acc.liveCaptions;
+    if (!needMag && !needNar && !needCap) return;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
+    if (snap == INVALID_HANDLE_VALUE) return;
     PROCESSENTRY32W entry{sizeof(entry)};
-    bool found = false;
     if (Process32FirstW(snap, &entry)) {
         do {
-            if (_wcsicmp(entry.szExeFile, exeName) == 0) { found = true; break; }
+            if (needMag && !acc.magnifier && _wcsicmp(entry.szExeFile, L"Magnify.exe") == 0) acc.magnifier = true;
+            if (needNar && !acc.narrator && _wcsicmp(entry.szExeFile, L"Narrator.exe") == 0) acc.narrator = true;
+            if (needCap && !acc.liveCaptions && _wcsicmp(entry.szExeFile, L"LiveCaptions.exe") == 0) acc.liveCaptions = true;
+            if ((!needMag || acc.magnifier) && (!needNar || acc.narrator) && (!needCap || acc.liveCaptions)) break;
         } while (Process32NextW(snap, &entry));
     }
     CloseHandle(snap);
-    return found;
 }
 
 void sendWinCombo(WORD key, bool control) {
@@ -2137,7 +2322,8 @@ struct __declspec(uuid("f8679f50-850a-41cf-9c72-430f290290c8")) IPolicyConfig : 
 constexpr CLSID CLSID_PolicyConfigClient = {0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
 }
 
-void Dock::queryQuickStates() {
+static ExtraWidgets::QuickStatesSnap readQuickStatesSync() {
+    ExtraWidgets::QuickStatesSnap snap{};
     // 1. Display projection topology
     UINT32 numPath = 0, numMode = 0;
     if (GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &numPath, &numMode) == ERROR_SUCCESS && numPath > 0) {
@@ -2145,7 +2331,7 @@ void Dock::queryQuickStates() {
         std::vector<DISPLAYCONFIG_MODE_INFO> modes(numMode);
         DISPLAYCONFIG_TOPOLOGY_ID topo = DISPLAYCONFIG_TOPOLOGY_INTERNAL;
         if (QueryDisplayConfig(QDC_DATABASE_CURRENT, &numPath, paths.data(), &numMode, modes.data(), &topo) == ERROR_SUCCESS) {
-            extra.displayTopology = static_cast<UINT32>(topo);
+            snap.displayTopology = static_cast<UINT32>(topo);
         }
     }
 
@@ -2154,28 +2340,29 @@ void Dock::queryQuickStates() {
     bool saver = GetSystemPowerStatus(&sps) && sps.SystemStatusFlag != 0;
     GUID overlay{};
     if (getOverlayScheme(overlay) && IsEqualGUID(overlay, GuidOverlayBetterBattery)) saver = true;
-    extra.energySaver = saver;
+    snap.energySaver = saver;
 
     // 3. Night light
-    extra.nightLight = isNightLightOn();
+    snap.nightLight = isNightLightOn();
 
     // 4. Nearby sharing
     DWORD nearShare = 0, sz = sizeof(nearShare);
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\CDP",
         L"NearShareChannelUserAuthzPolicy", RRF_RT_REG_DWORD, nullptr, &nearShare, &sz) == ERROR_SUCCESS) {
-        extra.nearbyShare = std::clamp(static_cast<int>(nearShare), 0, 2);
+        snap.nearbyShare = std::clamp(static_cast<int>(nearShare), 0, 2);
     } else {
-        extra.nearbyShare = 0;
+        snap.nearbyShare = 0;
     }
 
-    // 5. Accessibility
-    auto& acc = extra.accessibility;
-    acc.magnifier = FindWindowW(L"MagUIClass", nullptr) != nullptr || processRunningByName(L"Magnify.exe");
+    // 5. Accessibility (single Toolhelp32 pass only if needed!)
+    auto& acc = snap.accessibility;
+    acc.magnifier = FindWindowW(L"MagUIClass", nullptr) != nullptr;
+    acc.narrator = FindWindowW(L"NarratorHelperWindow", nullptr) != nullptr;
+    acc.liveCaptions = FindWindowW(L"LiveCaptionsDesktopWindow", nullptr) != nullptr;
+    checkAccessibilityProcesses(acc);
     DWORD cf = 0; sz = sizeof(cf);
     acc.colorFilter = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\ColorFiltering",
         L"Active", RRF_RT_REG_DWORD, nullptr, &cf, &sz) == ERROR_SUCCESS && cf != 0;
-    acc.narrator = FindWindowW(L"NarratorHelperWindow", nullptr) != nullptr || processRunningByName(L"Narrator.exe");
-    acc.liveCaptions = FindWindowW(L"LiveCaptionsDesktopWindow", nullptr) != nullptr || processRunningByName(L"LiveCaptions.exe");
     STICKYKEYS sk{sizeof(sk)};
     acc.stickyKeys = SystemParametersInfoW(SPI_GETSTICKYKEYS, sizeof(sk), &sk, 0) && (sk.dwFlags & SKF_STICKYKEYSON) != 0;
     HIGHCONTRASTW hc{sizeof(hc)};
@@ -2183,6 +2370,21 @@ void Dock::queryQuickStates() {
     DWORD mono = 0; sz = sizeof(mono);
     acc.monoAudio = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Multimedia\\Audio",
         L"AccessibilityMonoMixState", RRF_RT_REG_DWORD, nullptr, &mono, &sz) == ERROR_SUCCESS && mono != 0;
+    return snap;
+}
+
+void Dock::queryQuickStates() {
+    if (extra.quickStatesRequest.valid()) return;
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
+    try {
+        extra.quickStatesRequest = launchAsync([notify, stop]() {
+            if (stop && stop->load()) return ExtraWidgets::QuickStatesSnap{};
+            auto snap = readQuickStatesSync();
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return snap;
+        });
+    } catch (const std::exception&) {}
 }
 
 void Dock::toggleEnergySaver() {
@@ -2216,6 +2418,7 @@ void Dock::toggleEnergySaver() {
         }
     }
     if (activeScheme) LocalFree(activeScheme);
+    extra.energySaver = enable;
     queryQuickStates();
     paintSheet();
 }
@@ -2269,6 +2472,7 @@ void Dock::toggleNightLight() {
         const LONG wr = RegSetValueExW(hKey, L"Data", 0, REG_BINARY, data.data(), static_cast<DWORD>(data.size()));
         RegCloseKey(hKey);
         if (wr == ERROR_SUCCESS) {
+            extra.nightLight = !currentlyOn;
             queryQuickStates();
             paintSheet();
             return;
@@ -2291,6 +2495,7 @@ void Dock::setNearbyShare(int mode) {
         }
         RegCloseKey(hKey);
     }
+    extra.nearbyShare = mode;
     queryQuickStates();
     paintSheet();
 }
@@ -2303,7 +2508,7 @@ void Dock::toggleAccessibility(int item) {
             if (HWND mag = FindWindowW(L"MagUIClass", nullptr)) PostMessageW(mag, WM_CLOSE, 0, 0);
             else sendWinCombo(VK_ESCAPE, false);
         } else {
-            ShellExecuteW(nullptr, L"open", L"Magnify.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            launch(L"Magnify.exe");
         }
         extra.accessibility.magnifier = !extra.accessibility.magnifier;
         break;
@@ -2323,7 +2528,7 @@ void Dock::toggleAccessibility(int item) {
         if (extra.accessibility.narrator) {
             sendWinCombo(VK_RETURN, true);
         } else {
-            ShellExecuteW(nullptr, L"open", L"Narrator.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            launch(L"Narrator.exe");
         }
         extra.accessibility.narrator = !extra.accessibility.narrator;
         break;
@@ -2332,7 +2537,7 @@ void Dock::toggleAccessibility(int item) {
             if (HWND lc = FindWindowW(L"LiveCaptionsDesktopWindow", nullptr)) PostMessageW(lc, WM_CLOSE, 0, 0);
             else sendWinCombo('L', true);
         } else {
-            ShellExecuteW(nullptr, L"open", L"LiveCaptions.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            launch(L"LiveCaptions.exe");
         }
         extra.accessibility.liveCaptions = !extra.accessibility.liveCaptions;
         break;
@@ -2372,37 +2577,57 @@ void Dock::toggleAccessibility(int item) {
     paintSheet();
 }
 
-void Dock::refreshAudioEndpoints() {
-    extra.audioDevices.clear();
+static std::vector<AudioEndpointInfo> enumerateEndpointsSync(EDataFlow flow) {
+    std::vector<AudioEndpointInfo> list;
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ComPtr<IMMDeviceEnumerator> enumerator;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&enumerator))) || !enumerator)
-        return;
-    Text defaultId;
-    {
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&enumerator))) && enumerator) {
+        Text defaultId;
         ComPtr<IMMDevice> def;
-        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &def)) && def) {
+        const bool gotDef = (flow == eRender)
+            ? (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &def)) && def)
+            : ((SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &def)) ||
+                SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &def))) && def);
+        if (gotDef) {
             LPWSTR id{};
             if (SUCCEEDED(def->GetId(&id)) && id) { defaultId = id; CoTaskMemFree(id); }
         }
+        ComPtr<IMMDeviceCollection> collection;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &collection)) && collection) {
+            UINT count = 0;
+            collection->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                ComPtr<IMMDevice> device;
+                if (FAILED(collection->Item(i, &device)) || !device) continue;
+                LPWSTR rawId{};
+                if (FAILED(device->GetId(&rawId)) || !rawId) continue;
+                Text id = rawId;
+                CoTaskMemFree(rawId);
+                Text name = endpointName(*device.Get());
+                if (name.empty()) name = (flow == eRender) ? L"Ses çıkışı" : L"Mikrofon";
+                list.push_back({id, name, id == defaultId});
+            }
+            std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
+                return a.active > b.active;
+            });
+        }
     }
-    ComPtr<IMMDeviceCollection> collection;
-    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) || !collection) return;
-    UINT count = 0;
-    collection->GetCount(&count);
-    for (UINT i = 0; i < count; ++i) {
-        ComPtr<IMMDevice> device;
-        if (FAILED(collection->Item(i, &device)) || !device) continue;
-        LPWSTR rawId{};
-        if (FAILED(device->GetId(&rawId)) || !rawId) continue;
-        Text id = rawId;
-        CoTaskMemFree(rawId);
-        Text name = endpointName(*device.Get());
-        if (name.empty()) name = L"Ses çıkışı";
-        extra.audioDevices.push_back({id, name, id == defaultId});
-    }
-    std::stable_sort(extra.audioDevices.begin(), extra.audioDevices.end(), [](const auto& a, const auto& b) {
-        return a.active > b.active;
-    });
+    if (SUCCEEDED(comHr)) CoUninitialize();
+    return list;
+}
+
+void Dock::refreshAudioEndpoints() {
+    if (extra.audioDevRequest.valid()) return;
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
+    try {
+        extra.audioDevRequest = launchAsync([notify, stop]() {
+            if (stop && stop->load()) return std::vector<AudioEndpointInfo>{};
+            auto list = enumerateEndpointsSync(eRender);
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return list;
+        });
+    } catch (const std::exception&) {}
 }
 
 bool setDefaultAudioEndpointId(const Text& deviceId) {
@@ -2434,35 +2659,17 @@ void Dock::setAudioEndpoint(const Text& deviceId) {
 }
 
 void Dock::refreshMicEndpoints() {
-    extra.micDevices.clear();
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&enumerator))) || !enumerator)
-        return;
-    Text defaultId;
-    ComPtr<IMMDevice> def;
-    if ((SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &def)) ||
-         SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &def))) && def) {
-        LPWSTR raw{};
-        if (SUCCEEDED(def->GetId(&raw)) && raw) { defaultId = raw; CoTaskMemFree(raw); }
-    }
-    ComPtr<IMMDeviceCollection> collection;
-    if (FAILED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection)) || !collection) return;
-    UINT count = 0;
-    collection->GetCount(&count);
-    for (UINT i = 0; i < count; ++i) {
-        ComPtr<IMMDevice> device;
-        if (FAILED(collection->Item(i, &device)) || !device) continue;
-        LPWSTR rawId{};
-        if (FAILED(device->GetId(&rawId)) || !rawId) continue;
-        Text id = rawId;
-        CoTaskMemFree(rawId);
-        Text name = endpointName(*device.Get());
-        if (name.empty()) name = L"Mikrofon";
-        extra.micDevices.push_back({id, name, id == defaultId});
-    }
-    std::stable_sort(extra.micDevices.begin(), extra.micDevices.end(), [](const auto& a, const auto& b) {
-        return a.active > b.active;
-    });
+    if (extra.micDevRequest.valid()) return;
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
+    try {
+        extra.micDevRequest = launchAsync([notify, stop]() {
+            if (stop && stop->load()) return std::vector<AudioEndpointInfo>{};
+            auto list = enumerateEndpointsSync(eCapture);
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return list;
+        });
+    } catch (const std::exception&) {}
 }
 
 void Dock::setMicEndpoint(const Text& deviceId) {
@@ -2595,7 +2802,7 @@ void Dock::requestAppImages() {
     const HWND notify = hwnd;
     const auto stop = extra.proStop;
     try {
-        appImagesRequest = std::async(std::launch::async, [missing = std::move(missing), stop, notify] {
+        appImagesRequest = launchAsync([missing = std::move(missing), stop, notify] {
             const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             std::vector<IndexedBitmap> loaded;
             loaded.reserve(missing.size());
@@ -2651,7 +2858,7 @@ void Dock::requestInstalledAppImages(const std::vector<Text>& targets) {
     const HWND notify = hwnd;
     const auto stop = extra.proStop;
     try {
-        installedImagesRequest = std::async(std::launch::async, [batch = std::move(batch), stop, notify] {
+        installedImagesRequest = launchAsync([batch = std::move(batch), stop, notify] {
             const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             std::vector<IndexedBitmap> loaded;
             loaded.reserve(batch.size());
@@ -2707,6 +2914,127 @@ bool Dock::tickExtras(ULONGLONG stamp, const SYSTEMTIME& local) {
     pollInstalledAppImages();
     pollJumpList();
     pollNotifications();
+    if (extra.netFastRequest.valid() &&
+        extra.netFastRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            const auto st = extra.netFastRequest.get();
+            if (st.eth != extra.netEthernetFast || st.wifi != extra.netWifiFast) {
+                extra.netEthernetFast = st.eth;
+                extra.netWifiFast = st.wifi;
+                dirty = true;
+            }
+        } catch (const std::exception&) {}
+    }
+    if (extra.netThroughputRequest.valid() &&
+        extra.netThroughputRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            const auto s = extra.netThroughputRequest.get();
+            if (s.ok) {
+                if (extra.netAt && s.stamp > extra.netAt && s.in >= extra.in && s.out >= extra.out) {
+                    std::rotate(extra.download.begin(), extra.download.begin() + 1, extra.download.end());
+                    std::rotate(extra.upload.begin(), extra.upload.begin() + 1, extra.upload.end());
+                    extra.download.back() = (s.in - extra.in) * 1000 / (s.stamp - extra.netAt);
+                    extra.upload.back() = (s.out - extra.out) * 1000 / (s.stamp - extra.netAt);
+                    extra.networkReady = true;
+                    dirty = true;
+                } else extra.networkReady = false;
+                extra.in = s.in; extra.out = s.out; extra.netAt = s.stamp;
+            } else {
+                extra.networkReady = false; extra.netAt = 0;
+            }
+        } catch (const std::exception&) {}
+    }
+    if (extra.disksRequest.valid() &&
+        extra.disksRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            extra.disks = extra.disksRequest.get();
+            dirty = true;
+        } catch (const std::exception&) {}
+    }
+    if (extra.recycleRequest.valid() &&
+        extra.recycleRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            const LONGLONG next = extra.recycleRequest.get();
+            if (next != recycleItems) { recycleItems = next; dirty = true; }
+        } catch (const std::exception&) {}
+    }
+    if (extra.audioRequest.valid() &&
+        extra.audioRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            auto s = extra.audioRequest.get();
+            if (!barVolumeDrag && !volumeDrag && (s.volume >= 0 || extra.volume < 0)) {
+                const bool audioChanged = s.volume != extra.volume || s.muted != extra.muted || s.outputName != extra.outputName;
+                extra.volume = s.volume;
+                extra.muted = s.muted;
+                extra.outputName = std::move(s.outputName);
+                if (extra.volume >= 0) {
+                    const float sampled = extra.muted ? 0.f : std::clamp(extra.volume / 100.f, 0.f, 1.f);
+                    barVolumeTarget = sampled;
+                    if (barVolumeLevel < 0.f || !motionEnabled()) barVolumeLevel = sampled;
+                    else if (std::abs(barVolumeTarget - barVolumeLevel) >= 0.005f) {
+                        barVolumeAnimating = true;
+                        barVolumeTickMs = animNowMs();
+                        startAnimTimer();
+                    }
+                }
+                if (audioChanged) dirty = true;
+            }
+        } catch (const std::exception&) {}
+    }
+    if (extra.audioDevRequest.valid() &&
+        extra.audioDevRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            extra.audioDevices = extra.audioDevRequest.get();
+            if (panel && !sheetClosing && (page == Volume || (page == Quick && extra.quickSub == QuickSubPanel::AudioOutput)))
+                positionSheet();
+            else dirty = true;
+        } catch (const std::exception&) {}
+    }
+    if (extra.micDevRequest.valid() &&
+        extra.micDevRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            extra.micDevices = extra.micDevRequest.get();
+            if (panel && !sheetClosing && page == MicControl) positionSheet();
+            else dirty = true;
+        } catch (const std::exception&) {}
+    }
+    if (extra.quickStatesRequest.valid() &&
+        extra.quickStatesRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            const auto qs = extra.quickStatesRequest.get();
+            extra.displayTopology = qs.displayTopology;
+            extra.energySaver = qs.energySaver;
+            extra.nightLight = qs.nightLight;
+            extra.nearbyShare = qs.nearbyShare;
+            extra.accessibility = qs.accessibility;
+            dirty = true;
+        } catch (const std::exception&) {}
+    }
+    if (extra.wifiQuickRequest.valid() &&
+        extra.wifiQuickRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            const auto quick = extra.wifiQuickRequest.get();
+            if (quick.connected != extra.wifiConnected ||
+                (quick.connected && !quick.connectedName.empty() && extra.radios.network != quick.connectedName)) {
+                extra.wifiConnected = quick.connected;
+                if (quick.connected && !quick.connectedName.empty()) {
+                    extra.radios.network = quick.connectedName;
+                    extra.radios.adapter = quick.connectedAdapter;
+                }
+                dirty = true;
+            }
+        } catch (const std::exception&) {}
+    }
+    if (extra.branchRequest.valid() &&
+        extra.branchRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            auto next = extra.branchRequest.get();
+            if (extra.branchRequestRepo == model.repo && next != branch) {
+                branch = std::move(next);
+                dirty = true;
+            }
+        } catch (const std::exception&) {}
+    }
     if (extra.windowIconsRequest.valid() &&
         extra.windowIconsRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
@@ -2798,11 +3126,7 @@ bool Dock::tickExtras(ULONGLONG stamp, const SYSTEMTIME& local) {
         }
         if (res.audioChanged) {
             releaseAudioEndpoint();
-            audio(extra, 0, false);
-            if (extra.volume >= 0) {
-                barVolumeTarget = extra.muted ? 0.f : std::clamp(extra.volume / 100.f, 0.f, 1.f);
-                barVolumeLevel = barVolumeTarget;
-            }
+            sampleAudioAsync();
             refreshAudioEndpoints();
         }
         if (!res.message.empty()) report(std::move(res.message));
@@ -2886,7 +3210,7 @@ void Dock::requestWeather(bool refresh) {
     if (model.weatherCity < 0 || extra.weatherRequest.valid() || (!refresh && GetTickCount64() < extra.weatherAt)) return;
     extra.requestedCity = model.weatherCity;
     extra.weatherError = false;
-    try { extra.weatherRequest = std::async(std::launch::async, readWeather, model.weatherCity); }
+    try { extra.weatherRequest = launchSlowAsync(readWeather, model.weatherCity); }
     catch (const std::system_error&) { extra.weatherError = true; extra.weatherAt = GetTickCount64() + 180000; }
 }
 

@@ -23,6 +23,13 @@ constexpr auto CredDeepSeek = L"Vetra/DeepSeek";
 constexpr auto CredStripe   = L"Vetra/Stripe";
 constexpr auto CredDataFast = L"Vetra/DataFast";
 
+struct ScopedWinRtApartment {
+    ScopedWinRtApartment() { winrt::init_apartment(); }
+    ~ScopedWinRtApartment() { winrt::uninit_apartment(); }
+    ScopedWinRtApartment(const ScopedWinRtApartment&) = delete;
+    ScopedWinRtApartment& operator=(const ScopedWinRtApartment&) = delete;
+};
+
 Text formatCompact(long long n) {
     if (n < 0) return L"—";
     wchar_t buf[32]{};
@@ -227,6 +234,8 @@ Text httpGet(const wchar_t* domain, const Text& path, const Text& authHeader = {
 }
 
 // ---------- 1. Live CPU Temperature via persistent PDH query (no elevation needed!) ----------
+std::atomic<bool> gPdhStopping{false};
+
 struct PersistentPdhTemp {
     std::mutex mutex;
     PDH_HQUERY query{};
@@ -234,12 +243,10 @@ struct PersistentPdhTemp {
     std::vector<BYTE> buffer;
     bool attempted = false;
 
-    ~PersistentPdhTemp() {
-        if (query) { PdhCloseQuery(query); query = nullptr; counter = nullptr; }
-    }
-
     int readC() {
+        if (gPdhStopping.load(std::memory_order_acquire)) return -1;
         std::lock_guard lock(mutex);
+        if (gPdhStopping.load(std::memory_order_acquire)) return -1;
         if (!query) {
             if (attempted) return -1;
             attempted = true;
@@ -275,8 +282,9 @@ struct PersistentPdhTemp {
 };
 
 int readCpuTempC() {
-    static PersistentPdhTemp pdh;
-    return pdh.readC();
+    // Immortal heap singleton so process exit never destroys mutex/PDH while a detached worker is sampling.
+    static auto* pdh = new PersistentPdhTemp();
+    return pdh->readC();
 }
 
 // Persistent Windows Task Manager-matched CPU utility counter (\Processor Information(_Total)\% Processor Utility)
@@ -285,60 +293,78 @@ struct PersistentPdhCpu {
     PDH_HQUERY query{};
     PDH_HCOUNTER counter{};
     std::atomic<bool> ready{false};
+    std::atomic<bool> sampling{false};
+    std::atomic<int> cachedPct{-1};
     bool attempted = false;
     bool primed = false;
     ULONGLONG lastCollectAt = 0;
-    int lastPct = -1;
 
-    ~PersistentPdhCpu() {
-        if (query) { PdhCloseQuery(query); query = nullptr; counter = nullptr; }
-    }
-
-    void primeAsync() {
-        if (ready.load(std::memory_order_acquire)) return;
-        std::lock_guard lock(mutex);
-        if (query || attempted) return;
-        attempted = true;
-        if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) { query = nullptr; return; }
-        if (PdhAddEnglishCounterW(query, L"\\Processor Information(_Total)\\% Processor Utility", 0, &counter) != ERROR_SUCCESS &&
-            PdhAddEnglishCounterW(query, L"\\Processor(_Total)\\% Processor Time", 0, &counter) != ERROR_SUCCESS) {
-            PdhCloseQuery(query);
-            query = nullptr;
-            counter = nullptr;
+    void primeAndCollectLocked() {
+        if (gPdhStopping.load(std::memory_order_acquire)) return;
+        if (!query) {
+            if (attempted) return;
+            attempted = true;
+            if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) { query = nullptr; return; }
+            if (PdhAddEnglishCounterW(query, L"\\Processor Information(_Total)\\% Processor Utility", 0, &counter) != ERROR_SUCCESS &&
+                PdhAddEnglishCounterW(query, L"\\Processor(_Total)\\% Processor Time", 0, &counter) != ERROR_SUCCESS) {
+                PdhCloseQuery(query);
+                query = nullptr;
+                counter = nullptr;
+                return;
+            }
+            if (PdhCollectQueryData(query) == ERROR_SUCCESS) {
+                primed = true;
+                lastCollectAt = GetTickCount64();
+            }
+            ready.store(true, std::memory_order_release);
             return;
         }
-        if (PdhCollectQueryData(query) == ERROR_SUCCESS) {
-            primed = true;
-            lastCollectAt = GetTickCount64();
-        }
-        ready.store(true, std::memory_order_release);
-    }
-
-    int readPct() {
-        // Never delay-load/initialize PDH synchronously on the UI thread during startup.
-        if (!ready.load(std::memory_order_acquire)) return -1;
-        std::lock_guard lock(mutex);
-        if (!query) return -1;
         const ULONGLONG nowTick = GetTickCount64();
-        // Avoid tiny-delta jitter spikes when sample() is triggered back-to-back (e.g., opening a panel).
-        if (primed && lastCollectAt && nowTick - lastCollectAt < 500ULL) return lastPct;
-        if (PdhCollectQueryData(query) != ERROR_SUCCESS) return lastPct;
+        if (primed && lastCollectAt && nowTick - lastCollectAt < 600ULL) return;
+        if (PdhCollectQueryData(query) != ERROR_SUCCESS) return;
         lastCollectAt = nowTick;
-        if (!primed) { primed = true; return lastPct; }
+        if (!primed) { primed = true; return; }
         PDH_FMT_COUNTERVALUE value{};
         if (PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, nullptr, &value) == ERROR_SUCCESS &&
             (value.CStatus == ERROR_SUCCESS || value.CStatus == PDH_CSTATUS_NEW_DATA)) {
             if (std::isfinite(value.doubleValue)) {
-                lastPct = std::clamp(static_cast<int>(std::lround(value.doubleValue)), 0, 100);
+                cachedPct.store(std::clamp(static_cast<int>(std::lround(value.doubleValue)), 0, 100),
+                    std::memory_order_relaxed);
             }
         }
-        return lastPct;
+    }
+
+    void primeAsync() {
+        if (gPdhStopping.load(std::memory_order_acquire)) return;
+        std::lock_guard lock(mutex);
+        primeAndCollectLocked();
+    }
+
+    void requestBackgroundSample() {
+        if (gPdhStopping.load(std::memory_order_acquire)) return;
+        if (sampling.exchange(true, std::memory_order_acq_rel)) return;
+        try {
+            postBgTask([this] {
+                if (!gPdhStopping.load(std::memory_order_acquire)) {
+                    std::lock_guard lock(mutex);
+                    primeAndCollectLocked();
+                }
+                sampling.store(false, std::memory_order_release);
+            });
+        } catch (const std::exception&) {
+            sampling.store(false, std::memory_order_release);
+        }
+    }
+
+    int readPct() const {
+        // Lock-free atomic read: NEVER runs PdhCollectQueryData or locks a mutex on the UI thread!
+        return cachedPct.load(std::memory_order_relaxed);
     }
 };
 
 PersistentPdhCpu& sharedPdhCpu() {
-    static PersistentPdhCpu pdhCpu;
-    return pdhCpu;
+    static auto* pdhCpu = new PersistentPdhCpu();
+    return *pdhCpu;
 }
 
 int readCpuUtilityPctInternal() {
@@ -461,7 +487,7 @@ AiPlanLive fetchCodexAppServer(std::shared_ptr<std::atomic<bool>> stop) {
 
     std::string buf;
     bool sentRead = false;
-    const ULONGLONG deadline = GetTickCount64() + 5500;
+    const ULONGLONG deadline = GetTickCount64() + 8000;
     while (GetTickCount64() < deadline && (!stop || !stop->load())) {
         DWORD avail = 0;
         if (!PeekNamedPipe(g.outRd, nullptr, 0, nullptr, &avail, nullptr)) break;
@@ -504,6 +530,7 @@ AiPlanLive fetchCodexAppServer(std::shared_ptr<std::atomic<bool>> stop) {
                             out.planType = getJsonStr(rl, L"planType");
                             out.ready = true;
                             out.hasLimits = true;
+                            out.fromLiveApi = true;
                             out.sourceLabel = L"Codex canlı (app-server)";
                             out.updatedAt = std::time(nullptr);
                         }
@@ -558,14 +585,17 @@ AiPlanLive parseAntigravityUsage(const Text& response) {
             if (id == L"gemini-5h") {
                 out.p1 = percent;
                 out.r1At = resetAt;
+                out.r1WinMins = 300;
             } else {
                 out.p2 = percent;
                 out.r2At = resetAt;
+                out.r2WinMins = 10080;
             }
         }
     }
     out.ready = out.hasLimits = out.p1 >= 0 || out.p2 >= 0;
     if (out.ready) {
+        out.fromLiveApi = true;
         out.updatedAt = std::time(nullptr);
         out.sourceLabel = L"Antigravity CLI · Gemini Models";
     }
@@ -638,6 +668,7 @@ AiPlanLive fetchAntigravityUsage(const std::atomic<bool>& stop) {
     }
     FreeEnvironmentStringsW(env);
     if (!updateSet) childEnv.append(updateKey).append(L"true").push_back(L'\0');
+    childEnv.push_back(L'\0');
 
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
@@ -792,6 +823,24 @@ fs::path findNewestClaudeDesktopUsageFile(fs::file_time_type& outMtime) {
     return best;
 }
 
+void applyClaudeDesktopRollover(AiPlanLive& plan, time_t nowT) {
+    if (!plan.ready) return;
+    if (plan.p1 >= 0) {
+        if ((plan.r1At > 0 && plan.r1At <= nowT) ||
+            (plan.updatedAt > 0 && nowT - plan.updatedAt >= 5 * 3600)) {
+            plan.p1 = 100;
+            plan.r1At = 0;
+        }
+    }
+    if (plan.p2 >= 0) {
+        if ((plan.r2At > 0 && plan.r2At <= nowT) ||
+            (plan.updatedAt > 0 && nowT - plan.updatedAt >= 7 * 86400)) {
+            plan.p2 = 100;
+            plan.r2At = 0;
+        }
+    }
+}
+
 void readLocalClaudeDesktop(AiPlanLive& out) {
     static std::mutex cacheMu;
     static bool hasCached = false;
@@ -811,8 +860,10 @@ void readLocalClaudeDesktop(AiPlanLive& out) {
     {
         std::lock_guard lock(cacheMu);
         if (hasCached && cachedPath == path && cachedMtime == mtime && cachedSize == fsz) {
-            if (cachedPlan.ready && (cachedPlan.updatedAt <= 0 || nowT - cachedPlan.updatedAt <= 7 * 86400))
+            if (cachedPlan.ready && (cachedPlan.updatedAt <= 0 || nowT - cachedPlan.updatedAt <= 7 * 86400)) {
                 out = cachedPlan;
+                applyClaudeDesktopRollover(out, nowT);
+            }
             return;
         }
     }
@@ -826,13 +877,23 @@ void readLocalClaudeDesktop(AiPlanLive& out) {
         raw.erase(0, 3);
     }
 
+    struct DesktopSample {
+        time_t t = 0;
+        double fh = -1.0;
+        double sd = -1.0;
+        time_t fhr = 0;
+        time_t sdr = 0;
+    };
+
     AiPlanLive parsed{};
     JsonObject root{nullptr};
     if (JsonObject::TryParse(utf16(raw), root)) {
         const auto samples = root.GetNamedArray(L"samples", nullptr);
         if (samples && samples.Size() > 0) {
-            for (int i = static_cast<int>(samples.Size()) - 1; i >= 0; --i) {
-                const auto item = samples.GetAt(static_cast<uint32_t>(i));
+            std::vector<DesktopSample> rows;
+            rows.reserve(samples.Size());
+            for (uint32_t i = 0; i < samples.Size(); ++i) {
+                const auto item = samples.GetAt(i);
                 if (!item || item.ValueType() != JsonValueType::Object) continue;
                 const auto sample = item.GetObject();
                 JsonObject u{nullptr};
@@ -842,23 +903,68 @@ void readLocalClaudeDesktop(AiPlanLive& out) {
                 double sd = getJsonNum(u, L"sd", -1.0);
                 if (sd < 0.0) sd = getJsonNum(u, L"seven_day", -1.0);
                 if (fh < 0.0 && sd < 0.0) continue;
+                DesktopSample ds{};
+                ds.t = parseJsonTime(sample, L"t");
+                ds.fh = fh;
+                ds.sd = sd;
+                ds.fhr = parseJsonTime(u, L"fhr");
+                if (ds.fhr <= 0) ds.fhr = parseJsonTime(u, L"five_hour_resets_at");
+                ds.sdr = parseJsonTime(u, L"sdr");
+                if (ds.sdr <= 0) ds.sdr = parseJsonTime(u, L"seven_day_resets_at");
+                rows.push_back(ds);
+            }
 
-                const time_t sampleT = parseJsonTime(sample, L"t");
-                if (sampleT > 0 && nowT - sampleT > 7 * 86400) break;
+            if (!rows.empty()) {
+                const auto& last = rows.back();
+                const time_t sampleT = last.t > 0 ? last.t : fileTimeToEpoch(mtime);
+                if (sampleT <= 0 || nowT - sampleT <= 7 * 86400) {
+                    if (last.fh >= 0.0) parsed.p1 = std::clamp(100 - static_cast<int>(std::lround(last.fh)), 0, 100);
+                    if (last.sd >= 0.0) parsed.p2 = std::clamp(100 - static_cast<int>(std::lround(last.sd)), 0, 100);
+                    parsed.r1At = last.fhr;
+                    parsed.r2At = last.sdr;
 
-                if (fh >= 0.0) parsed.p1 = std::clamp(100 - static_cast<int>(std::lround(fh)), 0, 100);
-                if (sd >= 0.0) parsed.p2 = std::clamp(100 - static_cast<int>(std::lround(sd)), 0, 100);
-                parsed.r1At = parseJsonTime(u, L"fhr");
-                if (parsed.r1At <= 0) parsed.r1At = parseJsonTime(u, L"five_hour_resets_at");
-                parsed.r2At = parseJsonTime(u, L"sdr");
-                if (parsed.r2At <= 0) parsed.r2At = parseJsonTime(u, L"seven_day_resets_at");
-                parsed.r1WinMins = 300;
-                parsed.r2WinMins = 10080;
-                parsed.updatedAt = sampleT > 0 ? sampleT : fileTimeToEpoch(mtime);
-                parsed.ready = true;
-                parsed.hasLimits = (parsed.p1 >= 0 || parsed.p2 >= 0);
-                parsed.sourceLabel = L"Claude Desktop";
-                break;
+                    // When Claude Desktop omits explicit reset timestamps, infer window start from sample transitions
+                    // so expired 5h/7d windows roll over cleanly instead of sticking at stale values.
+                    if (parsed.r1At <= 0 && last.fh > 0.0 && sampleT > 0) {
+                        time_t winStart = sampleT;
+                        double curFh = last.fh;
+                        for (int i = static_cast<int>(rows.size()) - 2; i >= 0; --i) {
+                            const auto& prev = rows[static_cast<size_t>(i)];
+                            if (prev.fh < 0.0 || prev.t <= 0) continue;
+                            if (sampleT - prev.t > 5 * 3600 + 900) break;
+                            if (prev.fh <= 0.0 || prev.fh > curFh) break;
+                            winStart = prev.t;
+                            curFh = prev.fh;
+                        }
+                        parsed.r1At = std::min(winStart + 5 * 3600, sampleT + 5 * 3600);
+                    }
+                    if (parsed.r2At <= 0 && last.sd > 0.0 && sampleT > 0) {
+                        time_t winStart = sampleT;
+                        double curSd = last.sd;
+                        bool sawTransition = false;
+                        for (int i = static_cast<int>(rows.size()) - 2; i >= 0; --i) {
+                            const auto& prev = rows[static_cast<size_t>(i)];
+                            if (prev.sd < 0.0 || prev.t <= 0) continue;
+                            if (sampleT - prev.t > 7 * 86400 + 900) break;
+                            if (prev.sd <= 0.0 || prev.sd > curSd) {
+                                sawTransition = true;
+                                break;
+                            }
+                            winStart = prev.t;
+                            curSd = prev.sd;
+                        }
+                        if (sawTransition) {
+                            parsed.r2At = std::min(winStart + 7 * 86400, sampleT + 7 * 86400);
+                        }
+                    }
+
+                    parsed.r1WinMins = 300;
+                    parsed.r2WinMins = 10080;
+                    parsed.updatedAt = sampleT;
+                    parsed.ready = true;
+                    parsed.hasLimits = (parsed.p1 >= 0 || parsed.p2 >= 0);
+                    parsed.sourceLabel = L"Claude Desktop";
+                }
             }
         }
     }
@@ -871,7 +977,10 @@ void readLocalClaudeDesktop(AiPlanLive& out) {
         cachedSize = fsz;
         cachedPlan = parsed;
     }
-    if (parsed.ready) out = std::move(parsed);
+    if (parsed.ready) {
+        applyClaudeDesktopRollover(parsed, nowT);
+        out = std::move(parsed);
+    }
 }
 
 // ---------- 3B. Live Claude Code OAuth usage API (api.anthropic.com/api/oauth/usage, polite rate-limit handling) ----------
@@ -891,54 +1000,104 @@ bool parseClaudeOAuthWindow(const JsonObject& root, const wchar_t* key, int& pct
     return true;
 }
 
-AiPlanLive fetchClaudeOAuthUsage(std::shared_ptr<std::atomic<bool>> stop) {
+bool extractClaudeOAuthTokenFromJson(const std::string& raw, Text& outToken) {
+    if (raw.empty() || raw.size() > 256 * 1024) return false;
+    JsonObject root{nullptr}, oauth{nullptr};
+    if (!JsonObject::TryParse(utf16(raw), root)) return false;
+    if (!getJsonObject(root, L"claudeAiOauth", oauth) && !getJsonObject(root, L"claudeAi", oauth)) {
+        oauth = root;
+    }
+    Text token = getJsonStr(oauth, L"accessToken");
+    if (token.empty()) return false;
+    const time_t expiresAt = parseJsonTime(oauth, L"expiresAt");
+    const time_t nowT = std::time(nullptr);
+    if (expiresAt > 0 && expiresAt <= nowT + 30) {
+        SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
+        return false;
+    }
+    outToken = std::move(token);
+    return true;
+}
+
+bool readClaudeOAuthTokenFromCredMan(Text& outToken) {
+    DWORD count = 0;
+    PCREDENTIALW* creds = nullptr;
+    if (!CredEnumerateW(L"Claude Code-credentials*", 0, &count, &creds) || !creds) return false;
+    bool found = false;
+    for (DWORD i = 0; i < count && !found; ++i) {
+        const auto* c = creds[i];
+        if (!c || !c->CredentialBlob || c->CredentialBlobSize == 0 || c->CredentialBlobSize > 256 * 1024) continue;
+        std::string raw(reinterpret_cast<const char*>(c->CredentialBlob), c->CredentialBlobSize);
+        if (extractClaudeOAuthTokenFromJson(raw, outToken)) {
+            found = true;
+        }
+        SecureZeroMemory(raw.data(), raw.size());
+    }
+    CredFree(creds);
+    return found;
+}
+
+AiPlanLive fetchClaudeOAuthUsage(std::shared_ptr<std::atomic<bool>> stop, bool force = false) {
     static std::mutex apiMu;
     static ULONGLONG cooldownUntil = 0;
+    static ULONGLONG rateLimitUntil = 0;
     static bool hasRejectedMtime = false;
     static fs::file_time_type rejectedMtime{};
 
     AiPlanLive out;
     if (stop && stop->load()) return out;
-    const Text home = userProfileDir();
-    if (home.empty()) return out;
-    const fs::path credPath = fs::path(home) / L".claude" / L".credentials.json";
-    std::error_code ec;
-    if (!fs::is_regular_file(credPath, ec)) return out;
-    const auto mtime = fs::last_write_time(credPath, ec);
-    if (ec) return out;
 
     const ULONGLONG nowTick = GetTickCount64();
     {
         std::lock_guard lock(apiMu);
-        if (hasRejectedMtime && rejectedMtime == mtime) return out;
-        if (cooldownUntil && nowTick < cooldownUntil) return out;
-        cooldownUntil = nowTick + 15000ULL; // minimum 15s spacing even on manual refresh
+        if (rateLimitUntil && nowTick < rateLimitUntil) return out;
+        if (!force && cooldownUntil && nowTick < cooldownUntil) return out;
     }
 
+    Text token;
+    bool hasFile = false;
+    fs::file_time_type mtime{};
+    const Text home = userProfileDir();
+    if (!home.empty()) {
+        const fs::path credPath = fs::path(home) / L".claude" / L".credentials.json";
+        std::error_code ec;
+        if (fs::is_regular_file(credPath, ec) && !ec) {
+            mtime = fs::last_write_time(credPath, ec);
+            if (!ec) {
+                hasFile = true;
+                bool skipFile = false;
+                {
+                    std::lock_guard lock(apiMu);
+                    skipFile = !force && hasRejectedMtime && rejectedMtime == mtime;
+                }
+                if (!skipFile) {
+                    std::ifstream f(credPath, std::ios::binary);
+                    if (f) {
+                        std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                        extractClaudeOAuthTokenFromJson(raw, token);
+                        if (!raw.empty()) SecureZeroMemory(raw.data(), raw.size());
+                    }
+                }
+            }
+        }
+    }
+    if (token.empty()) {
+        readClaudeOAuthTokenFromCredMan(token);
+    }
     auto markRejected = [&]() {
+        if (!hasFile) return;
         std::lock_guard lock(apiMu);
         hasRejectedMtime = true;
         rejectedMtime = mtime;
     };
-
-    std::ifstream f(credPath, std::ios::binary);
-    if (!f) return out;
-    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (raw.empty() || raw.size() > 256 * 1024) { markRejected(); return out; }
-    JsonObject root{nullptr}, oauth{nullptr};
-    if (!JsonObject::TryParse(utf16(raw), root) ||
-        (!getJsonObject(root, L"claudeAiOauth", oauth) && !getJsonObject(root, L"claudeAi", oauth))) {
+    if (token.empty()) {
         markRejected();
         return out;
     }
-    Text token = getJsonStr(oauth, L"accessToken");
-    if (token.empty()) { markRejected(); return out; }
-    const time_t expiresAt = parseJsonTime(oauth, L"expiresAt");
-    const time_t nowT = std::time(nullptr);
-    if (expiresAt > 0 && expiresAt <= nowT + 30) {
-        SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
-        markRejected();
-        return out;
+
+    {
+        std::lock_guard lock(apiMu);
+        cooldownUntil = nowTick + 15000ULL; // minimum 15s spacing for background polls
     }
 
     Text hdrs = L"Authorization: Bearer " + token + L"\r\nanthropic-beta: oauth-2025-04-20\r\n";
@@ -950,7 +1109,7 @@ AiPlanLive fetchClaudeOAuthUsage(std::shared_ptr<std::atomic<bool>> stop) {
 
     if (status == 429) {
         std::lock_guard lock(apiMu);
-        cooldownUntil = GetTickCount64() + 600000ULL; // 10 min backoff on rate limit
+        rateLimitUntil = GetTickCount64() + 600000ULL; // 10 min backoff on rate limit
         return out;
     }
     if (status == 401 || status == 403) {
@@ -968,6 +1127,7 @@ AiPlanLive fetchClaudeOAuthUsage(std::shared_ptr<std::atomic<bool>> stop) {
         out.r2WinMins = 10080;
         out.ready = true;
         out.hasLimits = true;
+        out.fromLiveApi = true;
         out.sourceLabel = L"Claude canlı (OAuth)";
         out.updatedAt = std::time(nullptr);
     }
@@ -1794,6 +1954,10 @@ PlanDisplay resolvePlan(int plan, const Model& model, const ExtraWidgets& extra,
             } else {
                 out.r1 = formatResetCountdown(out.r1At, out.p1, live.r1WinMins);
             }
+        } else if (idx == 0 && !live.fromLiveApi && !live.fromFeedFile && out.p1 >= 0 &&
+                   live.updatedAt > 0 && nowT - live.updatedAt >= 5 * 3600) {
+            out.p1 = 100;
+            out.r1 = L"—";
         }
         if (out.r2At > 0) {
             if (out.r2At <= nowT) {
@@ -1803,6 +1967,10 @@ PlanDisplay resolvePlan(int plan, const Model& model, const ExtraWidgets& extra,
             } else {
                 out.r2 = formatResetCountdown(out.r2At, out.p2, live.r2WinMins);
             }
+        } else if (idx == 0 && !live.fromLiveApi && !live.fromFeedFile && out.p2 >= 0 &&
+                   live.updatedAt > 0 && nowT - live.updatedAt >= 7 * 86400) {
+            out.p2 = 100;
+            out.r2 = L"—";
         }
         if (out.r3At > 0) {
             if (out.r3At <= nowT) {
@@ -1834,7 +2002,7 @@ PlanDisplay resolvePlan(int plan, const Model& model, const ExtraWidgets& extra,
 
 bool planLiveChanged(const AiPlanLive& a, const AiPlanLive& b) {
     return a.ready != b.ready || a.hasLimits != b.hasLimits || a.hasTokens != b.hasTokens ||
-           a.fromFeedFile != b.fromFeedFile ||
+           a.fromFeedFile != b.fromFeedFile || a.fromLiveApi != b.fromLiveApi ||
            a.p1 != b.p1 || a.p2 != b.p2 || a.p3 != b.p3 ||
            a.r1At != b.r1At || a.r2At != b.r2At || a.r3At != b.r3At ||
            a.l1 != b.l1 || a.l2 != b.l2 || a.l3 != b.l3 ||
@@ -1865,6 +2033,8 @@ constexpr std::array<std::array<int, 2>, 3> PlanPairs{{{0, 1}, {0, 2}, {1, 2}}};
 }
 
 int readCpuUtilityPct() { return readCpuUtilityPctInternal(); }
+void requestCpuUtilitySampleAsync() { sharedPdhCpu().requestBackgroundSample(); }
+void stopProPdh() { gPdhStopping.store(true, std::memory_order_release); }
 
 void Dock::drawProWidget(View& view, int id, Box b, Palette p, bool preview, bool) {
     auto& d = view.d;
@@ -2262,7 +2432,16 @@ void Dock::sampleProWidgets(bool forceWeb) {
     const bool needCpuPdh = needTemp || active(System) || active(CpuMeter);
     const bool needLocal = forceWeb || needTemp || needCpuPdh || aiAny;
 
-    // Fast continuous local telemetry (persistent PDH + mtime-gated ai_usage.json every 5s),
+    // Trigger an immediate refresh if any active window's reset deadline has just elapsed.
+    const time_t nowT = std::time(nullptr);
+    const auto expiredReset = [nowT](const AiPlanLive& pl) {
+        return pl.ready && ((pl.r1At > 0 && pl.r1At <= nowT) || (pl.r2At > 0 && pl.r2At <= nowT));
+    };
+    if (expiredReset(extra.aiLive[0])) extra.claudeLiveAt = 0;
+    if (expiredReset(extra.aiLive[1])) extra.codexLiveAt = 0;
+    if (expiredReset(extra.antigravityLive)) extra.antigravityAt = 0;
+
+    // Fast continuous local telemetry (persistent PDH + mtime-gated Claude Desktop & ai_usage.json every 5s),
     // while expensive recursive JSONL/SQLite log scans run ONLY for active providers every 30s.
     static ULONGLONG lastDeepScanAt = 0;
     const bool doDeepScan = forceWeb || !lastDeepScanAt || (stamp - lastDeepScanAt >= 30000);
@@ -2271,16 +2450,16 @@ void Dock::sampleProWidgets(bool forceWeb) {
         if (doDeepScan && aiAny) lastDeepScanAt = stamp;
         const bool scanClaudeDesktop = needClaude;
         const bool scanClaude   = doDeepScan && needClaude;
-        const bool scanCodex    = doDeepScan && needCodex && !(extra.aiLive[1].ready && !extra.aiLive[1].fromFeedFile && !forceWeb);
+        const bool scanCodex    = doDeepScan && needCodex && !(extra.aiLive[1].ready && extra.aiLive[1].fromLiveApi && !extra.aiLive[1].fromFeedFile && !forceWeb);
         const bool scanGemini   = doDeepScan && needGemini && !extra.antigravityLive.ready;
         const bool scanOpenCode = doDeepScan && needOpenCode;
         const bool scanFeed     = forceWeb || aiAny;
         const HWND notify = hwnd;
         const auto stop = extra.proStop;
         try {
-            extra.proLocalRequest = std::async(std::launch::async,
+            extra.proLocalRequest = launchAsync(
                 [needTemp, needCpuPdh, scanClaudeDesktop, scanClaude, scanCodex, scanGemini, scanOpenCode, scanFeed, notify, stop]() {
-                winrt::init_apartment();
+                ScopedWinRtApartment apt;
                 ProLocalSnapshot snap;
                 if (needCpuPdh) sharedPdhCpu().primeAsync();
                 if (needTemp) snap.cpuTempC = readCpuTempC();
@@ -2295,63 +2474,61 @@ void Dock::sampleProWidgets(bool forceWeb) {
                 if (scanGemini)   readLocalGemini(snap.ai[2]);
                 if (scanOpenCode) readLocalOpenCode(snap.ai[7]);
                 if (scanFeed)     readAiFeedFile(snap.ai);
-                winrt::uninit_apartment();
                 if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
                 return snap;
             });
         } catch (const std::exception&) {}
     }
 
-    // Live Claude Code OAuth usage API refresh (60s when OAuth is active; 15s lightweight mtime check when idle)
+    // Live Claude Code OAuth usage API refresh (45s when OAuth is active; 15s lightweight check when idle)
     const bool needClaudeLive = forceWeb || triple || active(ClaudeUsage) || active(ClaudePlanUsage) ||
         (aiLimits && (model.aiLimitFirst == 0 || model.aiLimitSecond == 0));
     if (needClaudeLive && !extra.aiLive[0].fromFeedFile && !extra.claudeLiveRequest.valid() &&
         (forceWeb || !extra.claudeLiveAt || stamp >= extra.claudeLiveAt)) {
-        const bool oauthActive = extra.aiLive[0].hasLimits && extra.aiLive[0].r1At > 0;
-        extra.claudeLiveAt = stamp + (oauthActive ? 60000ULL : 15000ULL);
+        extra.claudeLiveAt = stamp + (extra.aiLive[0].fromLiveApi ? 45000ULL : 15000ULL);
         const HWND notify = hwnd;
         auto stop = extra.proStop;
+        const bool manualForce = forceWeb;
         try {
-            extra.claudeLiveRequest = std::async(std::launch::async, [stop, notify]() {
-                winrt::init_apartment();
-                auto res = fetchClaudeOAuthUsage(stop);
-                winrt::uninit_apartment();
+            extra.claudeLiveRequest = launchSlowAsync([stop, notify, manualForce]() {
+                ScopedWinRtApartment apt;
+                auto res = fetchClaudeOAuthUsage(stop, manualForce);
                 if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
                 return res;
             });
         } catch (const std::exception&) {}
     }
 
-    // Official Codex app-server live rate-limit refresh (every 60s when visible, or immediately on Yenile)
+    // Official Codex app-server live rate-limit refresh (every 45s when visible, or immediately on refresh)
     const bool needCodexLive = forceWeb || triple || active(ChatGptUsage) ||
         (aiLimits && (model.aiLimitFirst == 1 || model.aiLimitSecond == 1));
-    if (needCodexLive && !extra.codexLiveRequest.valid() && (forceWeb || !extra.codexLiveAt || stamp >= extra.codexLiveAt)) {
-        extra.codexLiveAt = stamp + 60000;
+    if (needCodexLive && !extra.aiLive[1].fromFeedFile && !extra.codexLiveRequest.valid() &&
+        (forceWeb || !extra.codexLiveAt || stamp >= extra.codexLiveAt)) {
+        extra.codexLiveAt = stamp + 45000ULL;
         const HWND notify = hwnd;
         auto stop = extra.proStop;
         try {
-            extra.codexLiveRequest = std::async(std::launch::async, [stop, notify]() {
-                winrt::init_apartment();
+            extra.codexLiveRequest = launchSlowAsync([stop, notify]() {
+                ScopedWinRtApartment apt;
                 auto res = fetchCodexAppServer(stop);
-                winrt::uninit_apartment();
                 if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
                 return res;
             });
         } catch (const std::exception&) {}
     }
 
-    const bool needAntigravity = triple || active(GeminiUsage) ||
+    // Live Antigravity CLI usage refresh (every 45s when visible, or immediately on refresh)
+    const bool needAntigravity = forceWeb || triple || active(GeminiUsage) ||
         (aiLimits && (model.aiLimitFirst == 2 || model.aiLimitSecond == 2));
     if (needAntigravity && !extra.aiLive[2].fromFeedFile && !extra.antigravityRequest.valid() &&
-        (forceWeb || stamp >= extra.antigravityAt)) {
-        extra.antigravityAt = stamp + 60000;
+        (forceWeb || !extra.antigravityAt || stamp >= extra.antigravityAt)) {
+        extra.antigravityAt = stamp + 45000ULL;
         const HWND notify = hwnd;
         auto stop = extra.proStop;
         try {
-            extra.antigravityRequest = std::async(std::launch::async, [stop, notify]() {
-                winrt::init_apartment();
+            extra.antigravityRequest = launchSlowAsync([stop, notify]() {
+                ScopedWinRtApartment apt;
                 auto live = fetchAntigravityUsage(*stop);
-                winrt::uninit_apartment();
                 if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
                 return live;
             });
@@ -2377,16 +2554,18 @@ void Dock::sampleProWidgets(bool forceWeb) {
         extra.proWebAt = stamp + 180000; // 3 min refresh
         if (webMask) {
             const Text ghUser = model.githubUser;
+            const HWND notify = hwnd;
+            const auto stop = extra.proStop;
             try {
-                extra.proWebRequest = std::async(std::launch::async, [webMask, ghUser, dsKey, stKey, dfKey]() {
-                    winrt::init_apartment();
+                extra.proWebRequest = launchSlowAsync([webMask, ghUser, dsKey, stKey, dfKey, notify, stop]() {
+                    ScopedWinRtApartment apt;
                     ProWebSnapshot snap;
                     snap.mask = webMask;
                     if (webMask & 1u) snap.github = fetchGitHub(ghUser);
                     if (webMask & 2u) snap.deepSeek = fetchDeepSeek(dsKey);
                     if (webMask & 4u) snap.stripe = fetchStripe(stKey);
                     if (webMask & 8u) snap.dataFast = fetchDataFast(dfKey);
-                    winrt::uninit_apartment();
+                    if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
                     return snap;
                 });
             } catch (const std::exception&) {}
@@ -2394,24 +2573,33 @@ void Dock::sampleProWidgets(bool forceWeb) {
     }
 }
 
-bool Dock::tickProWidgets(ULONGLONG) {
+bool Dock::tickProWidgets(ULONGLONG stamp) {
     bool dirty = false;
     if (extra.antigravityRequest.valid() &&
         extra.antigravityRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         AiPlanLive live;
         try { live = extra.antigravityRequest.get(); } catch (const std::exception&) {}
-        if (!extra.aiLive[2].fromFeedFile && planLiveChanged(extra.antigravityLive, live)) dirty = true;
-        if (!extra.aiLive[2].fromFeedFile) extra.antigravityLive = std::move(live);
+        if (live.ready) {
+            if (!extra.aiLive[2].fromFeedFile) {
+                if (planLiveChanged(extra.antigravityLive, live)) dirty = true;
+                extra.antigravityLive = std::move(live);
+            }
+        } else {
+            // Preserve last known live Antigravity quota on transient CLI timeout and retry sooner.
+            extra.antigravityAt = std::min(extra.antigravityAt, stamp + 20000ULL);
+        }
     }
     if (extra.claudeLiveRequest.valid() && extra.claudeLiveRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
             auto live = extra.claudeLiveRequest.get();
             if (live.ready && !extra.aiLive[0].fromFeedFile) {
                 mergeClaudeTokens(live, extra.aiLive[0]);
-                if (!extra.aiLive[0].hasLimits || live.updatedAt >= extra.aiLive[0].updatedAt) {
+                if (!extra.aiLive[0].hasLimits || live.updatedAt >= extra.aiLive[0].updatedAt || !extra.aiLive[0].fromLiveApi) {
                     if (planLiveChanged(extra.aiLive[0], live)) dirty = true;
                     extra.aiLive[0] = std::move(live);
                 }
+            } else if (!live.ready && extra.aiLive[0].fromLiveApi) {
+                extra.claudeLiveAt = std::min(extra.claudeLiveAt, stamp + 20000ULL);
             }
         } catch (const std::exception&) {}
     }
@@ -2421,6 +2609,8 @@ bool Dock::tickProWidgets(ULONGLONG) {
             if (live.ready && !extra.aiLive[1].fromFeedFile) {
                 if (planLiveChanged(extra.aiLive[1], live)) dirty = true;
                 extra.aiLive[1] = std::move(live);
+            } else if (!live.ready) {
+                extra.codexLiveAt = std::min(extra.codexLiveAt, stamp + 20000ULL);
             }
         } catch (const std::exception&) {}
     }
@@ -2449,7 +2639,9 @@ bool Dock::tickProWidgets(ULONGLONG) {
                     }
                     if (!snap.ai[0].hasTokens && extra.aiLive[0].hasTokens)
                         mergeClaudeTokens(snap.ai[0], extra.aiLive[0]);
-                    if (extra.aiLive[0].hasLimits && extra.aiLive[0].r1At > 0 && snap.ai[0].r1At == 0 &&
+                    // Never let an older local Claude Desktop file overwrite a fresher live Claude OAuth snapshot
+                    // (even when 5h is 100% and r1At == 0!).
+                    if (extra.aiLive[0].fromLiveApi && extra.aiLive[0].hasLimits &&
                         extra.aiLive[0].updatedAt >= snap.ai[0].updatedAt) {
                         AiPlanLive merged = extra.aiLive[0];
                         mergeClaudeTokens(merged, snap.ai[0]);
@@ -2462,7 +2654,7 @@ bool Dock::tickProWidgets(ULONGLONG) {
                 }
                 // Don't let an older local .codex/sessions JSONL overwrite a fresher codex app-server live snapshot
                 if (i == 1 && !snap.ai[1].fromFeedFile && extra.aiLive[1].ready && !extra.aiLive[1].fromFeedFile &&
-                    extra.aiLive[1].updatedAt >= snap.ai[1].updatedAt) continue;
+                    (extra.aiLive[1].fromLiveApi || extra.aiLive[1].updatedAt >= snap.ai[1].updatedAt)) continue;
                 if (planLiveChanged(extra.aiLive[i], snap.ai[i])) dirty = true;
                 extra.aiLive[i] = std::move(snap.ai[i]);
             }
@@ -2646,6 +2838,7 @@ void Dock::editProWidget(int id) {
         extra.proLocalAt = 0;
         extra.claudeLiveAt = 0;
         extra.codexLiveAt = 0;
+        extra.antigravityAt = 0;
         sampleProWidgets(true);
         changed(false);
         return;
@@ -2910,13 +3103,13 @@ void Dock::proPanel(Palette p) {
         button(sheet, p, box(29, 338, 210, 34), L"Değerleri düzenle",
             [this, id] { editProWidget(id); }, true);
         button(sheet, p, box(249, 338, 160, 34), L"Şimdi yenile", [this] {
-            extra.proLocalAt = 0; extra.claudeLiveAt = 0; extra.codexLiveAt = 0; extra.proWebAt = 0; sampleProWidgets(true); paintSheet();
+            extra.proLocalAt = 0; extra.claudeLiveAt = 0; extra.codexLiveAt = 0; extra.antigravityAt = 0; extra.proWebAt = 0; sampleProWidgets(true); paintSheet();
         });
     } else {
         button(sheet, p, box(29, 338, 142, 34), L"Değer düzenle", [this, id] { editProWidget(id); }, true);
         button(sheet, p, box(179, 338, 126, 34), L"JSON dosyası", [this] { openAiFeedInExplorer(panel ? panel : hwnd); });
         button(sheet, p, box(313, 338, 96, 34), L"Yenile", [this] {
-            extra.proLocalAt = 0; extra.claudeLiveAt = 0; extra.codexLiveAt = 0; extra.proWebAt = 0; sampleProWidgets(true); paintSheet();
+            extra.proLocalAt = 0; extra.claudeLiveAt = 0; extra.codexLiveAt = 0; extra.antigravityAt = 0; extra.proWebAt = 0; sampleProWidgets(true); paintSheet();
         });
     }
 }

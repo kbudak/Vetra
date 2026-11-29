@@ -13,7 +13,7 @@ inline constexpr auto DockClass = L"Vetra.Window";
 inline constexpr auto MonitorDockClass = L"Vetra.MonitorDock";
 inline constexpr auto PanelClass = L"Vetra.Panel";
 inline constexpr UINT TrayMessage = WM_APP + 1, ShowStudio = WM_APP + 2, AsyncWake = WM_APP + 3,
-    StartupDeferred = WM_APP + 4, LaunchFailedMsg = WM_APP + 5;
+    StartupDeferred = WM_APP + 4, LaunchFailedMsg = WM_APP + 5, TrayWorkerMsg = WM_APP + 6;
 inline constexpr UINT_PTR TraySyncTick = 10;
 inline constexpr UINT_PTR SessionTimerTick = 12;
 inline constexpr UINT_PTR ChromePreviewTick = 13;
@@ -195,19 +195,9 @@ public:
     std::vector<TrayWindowSnap> trayPreWindows;
     std::vector<HWND> trayIgnoredPopups;
     TrayMenuItem trayPendingExec;
-    bool trayLoading = false, trayNeedsReveal = false, trayOverflowSettled = false, trayRightClickPending = false;
-    bool trayActionOnTaskbar = false, trayUsedKeyboardMenu = false, trayFallbackMouseSent = false, trayCursorLocked = false;
-    int trayRightClickStep = 0;
-    std::array<HWINEVENTHOOK, 3> trayHooks{};
-    struct TrayCaptureResult {
-        uint64_t generation = 0;
-        bool ok = false;
-        bool revealedTaskbar = false;
-        bool passiveWarmup = false;
-        std::vector<TrayItem> items;
-    };
-    std::future<TrayCaptureResult> trayCaptureRequest;
+    bool trayLoading = false, trayNeedsReveal = false, trayCaptureInFlight = false;
     uint64_t trayCaptureGen = 0;
+    uint64_t trayActionGen = 0;
     std::shared_ptr<std::atomic<bool>> trayCaptureCancel;
     HWINEVENTHOOK windowHook{};
     bool windowSyncScheduled = false;
@@ -437,6 +427,7 @@ public:
     void sample();
     void tick(bool pollWindows = true);
     void sampleExtras(bool immediate = false);
+    void sampleAudioAsync();
     bool tickExtras(ULONGLONG stamp, const SYSTEMTIME& local);
     void changeVolume(int by, bool mute = false);
     void setVolumeLevel(float level, bool instant = false, bool dragging = false);
@@ -463,6 +454,7 @@ public:
     void showSystemTray(float x = -1);
     void refreshSystemTray(bool forceReload = false);
     void pollTrayCapture();
+    void pollTrayWorker();
     void prewarmTrayCaches();
     void startWindowHook();
     void stopWindowHook();
@@ -479,7 +471,8 @@ public:
     void stopTraySync(bool forceRestore = false, bool preserveExecutedPopup = false);
     void pollDeferredTrayUncloak();
     Design::TrayGridLayout trayGridLayout() const;
-    bool trayBusy() const { return trayAction != TrayAction::None; }
+    bool trayBusy() const { return trayAction != TrayAction::None && trayAction != TrayAction::Capture; }
+    bool isTrayShellWindow(HWND w) const;
     bool invokeSystemTray();
     void requestNativeFlyout(NativeFlyout flyout);
     void updateNativeFlyout();
@@ -564,6 +557,7 @@ public:
     void updateInstalledApps();
     void loadRecentFiles();
     void refreshRecycleBin();
+    void refreshBranchAsync();
     void startCapture(int mode, HWND target = nullptr);
     void finishCapture();
     void launchShortcut(const Shortcut& app);

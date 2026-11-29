@@ -947,7 +947,7 @@ void Dock::studio(Palette p) {
                 model.profile = i;
                 orderPage = 0;
                 sheet.key = sheet.hover = -1;
-                if (shown(Git)) branch = currentBranch(model.repo);
+                if (shown(Git)) refreshBranchAsync();
                 sampleExtras(true);
                 changed(true);
             });

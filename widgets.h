@@ -2,9 +2,46 @@
 #include "model.h"
 #include <atomic>
 #include <ctime>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
+#include <thread>
+#include <type_traits>
+
+// Persistent two-lane background thread pool (pre-warmed before Vetra.Window is created).
+// Eliminates per-call CreateThread() on the UI thread (which acquires the NT Loader Lock and
+// can block the UI thread for 150-2000ms whenever another thread loads a DLL or COM server).
+void initBgPool();
+void stopBgPool();
+void postBgTask(std::function<void()> task, bool slowLane = false);
+
+// Non-blocking async helper backed by VetraBgPool whose returned std::future destructor NEVER blocks the UI thread.
+template<class Fn, class... Args>
+auto launchAsync(Fn&& fn, Args&&... args)
+    -> std::future<std::invoke_result_t<std::decay_t<Fn>, std::decay_t<Args>...>> {
+    using R = std::invoke_result_t<std::decay_t<Fn>, std::decay_t<Args>...>;
+    auto pt = std::make_shared<std::packaged_task<R()>>(
+        [f = std::forward<Fn>(fn), tup = std::make_tuple(std::forward<Args>(args)...)]() mutable -> R {
+            return std::apply(std::move(f), std::move(tup));
+        });
+    auto fut = pt->get_future();
+    postBgTask([pt = std::move(pt)]() mutable { (*pt)(); }, false);
+    return fut;
+}
+
+template<class Fn, class... Args>
+auto launchSlowAsync(Fn&& fn, Args&&... args)
+    -> std::future<std::invoke_result_t<std::decay_t<Fn>, std::decay_t<Args>...>> {
+    using R = std::invoke_result_t<std::decay_t<Fn>, std::decay_t<Args>...>;
+    auto pt = std::make_shared<std::packaged_task<R()>>(
+        [f = std::forward<Fn>(fn), tup = std::make_tuple(std::forward<Args>(args)...)]() mutable -> R {
+            return std::apply(std::move(f), std::move(tup));
+        });
+    auto fut = pt->get_future();
+    postBgTask([pt = std::move(pt)]() mutable { (*pt)(); }, true);
+    return fut;
+}
 
 namespace Gdiplus { class Bitmap; }
 
@@ -181,6 +218,7 @@ struct AiPlanLive {
     bool hasLimits = false;
     bool hasTokens = false;
     bool fromFeedFile = false;
+    bool fromLiveApi = false;
     int p1 = -1, p2 = -1, p3 = -1;
     time_t r1At = 0, r2At = 0, r3At = 0;
     int r1WinMins = 0, r2WinMins = 0;
@@ -249,6 +287,27 @@ struct ExtraWidgets {
     HKL activeKeyboardHkl{};
     Text keyboardShort, keyboardSub;
     bool netEthernetFast = false, netWifiFast = false;
+    struct NetFastState { bool eth = false, wifi = false; };
+    std::future<NetFastState> netFastRequest;
+    struct NetThroughputSample { ULONGLONG in = 0, out = 0, stamp = 0; bool ok = false; };
+    std::future<NetThroughputSample> netThroughputRequest;
+    std::future<std::vector<Disk>> disksRequest;
+    std::future<LONGLONG> recycleRequest;
+    std::future<std::vector<AudioEndpointInfo>> audioDevRequest;
+    std::future<std::vector<AudioEndpointInfo>> micDevRequest;
+    struct AudioSample { int volume = -1; bool muted = false; Text outputName; };
+    std::future<AudioSample> audioRequest;
+    struct QuickStatesSnap {
+        UINT32 displayTopology = 1;
+        bool energySaver = false;
+        bool nightLight = false;
+        int nearbyShare = 0;
+        AccessibilityState accessibility{};
+    };
+    std::future<QuickStatesSnap> quickStatesRequest;
+    std::future<WifiScanResult> wifiQuickRequest;
+    std::future<Text> branchRequest;
+    Text branchRequestRepo;
     ULONGLONG lastRadioPollAt = 0, lastStatusFastAt = 0, lastNotifPollAt = 0;
     std::vector<WinNotification> notifications;
     std::future<std::vector<WinNotification>> notifRequest;
@@ -340,4 +399,6 @@ std::shared_ptr<Gdiplus::Bitmap> iconFromLocation(const Text& iconPath, int icon
 JumpListData readAppJumpList(const Shortcut& app, const std::vector<HWND>& appWindows);
 void prewarmJumpListIndex();
 int readCpuUtilityPct();
+void requestCpuUtilitySampleAsync();
+void stopProPdh();
 bool setDefaultAudioEndpointId(const Text& deviceId);

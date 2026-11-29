@@ -85,6 +85,8 @@ struct Draw {
     static bool initialize();
     static void shutdown();
     void release();
+    bool ensureTarget();
+    void warmTarget();
     bool begin(HWND hwnd, int pixelWidth, int pixelHeight, float factor);
     void end(const POINT* origin = nullptr);
     void present(const POINT* origin = nullptr);

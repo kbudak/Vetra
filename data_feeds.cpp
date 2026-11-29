@@ -148,12 +148,13 @@ std::optional<Quote> readCrypto(const Text& pair) {
     return {};
 }
 
-MarketResult readMarket(unsigned requested, std::array<Text, 4> stocks, Text crypto, Text key) {
+MarketResult readMarket(unsigned requested, std::array<Text, 4> stocks, Text crypto) {
     MarketResult result;
     result.requested = requested;
     Apartment apartment;
-    if (requested & 1) result.quotes[0] = readStock(stocks[0], key, true);
-    if (requested & 2) {
+    const Text key = (requested & 3u) ? marketKey() : Text{};
+    if ((requested & 1) && !key.empty()) result.quotes[0] = readStock(stocks[0], key, true);
+    if ((requested & 2) && !key.empty()) {
         for (int i = 1; i <= 3; ++i) {
             const auto earlier = std::find(stocks.begin(), stocks.begin() + i, stocks[i]);
             const int match = static_cast<int>(earlier - stocks.begin());
@@ -237,7 +238,7 @@ void Dock::requestCurrency(bool force) {
         return;
     }
     try {
-        extra.exchangeRequest = std::async(std::launch::async, [from, to] {
+        extra.exchangeRequest = launchSlowAsync([from, to] {
             ExtraWidgets::ExchangeRate rate{from, to, 0.0, {}};
             try {
                 const Apartment apartment;
@@ -259,18 +260,16 @@ void Dock::requestCurrency(bool force) {
 void Dock::requestMarket(bool refresh) {
     if (extra.marketRequest.valid()) return;
     const auto stamp = GetTickCount64();
-    const auto key = marketKey();
     unsigned requested = 0;
     for (int i = 0; i < 3; ++i) {
         if (!refresh && (stamp < extra.marketAt[i] || (page != StockChart + i && !shown(StockChart + i)))) continue;
         if (refresh && page != StockChart + i) continue;
-        if (i < 2 && key.empty()) continue;
         requested |= 1u << i;
         extra.marketAt[i] = stamp + (i == 2 ? 60000 : 600000);
     }
     if (!requested) return;
     try {
-        extra.marketRequest = std::async(std::launch::async, readMarket, requested, model.stockSymbols, model.cryptoSymbol, key);
+        extra.marketRequest = launchSlowAsync(readMarket, requested, model.stockSymbols, model.cryptoSymbol);
     } catch (const std::system_error&) { extra.marketErrors |= requested; }
 }
 

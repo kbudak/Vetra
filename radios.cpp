@@ -231,7 +231,7 @@ void Dock::queryRadios(int toggle) {
         AccessOperation permission{nullptr};
         if (toggle >= 1 && toggle <= 3) permission = Radio::RequestAccessAsync();
         const HWND notify = hwnd;
-        extra.radioRequest = std::async(std::launch::async, [toggle, permission, prevAirplane, prevWifi, prevBt, notify]() {
+        extra.radioRequest = launchSlowAsync([toggle, permission, prevAirplane, prevWifi, prevBt, notify]() {
             winrt::init_apartment();
             RadioStatus status;
             try {
@@ -333,7 +333,7 @@ void Dock::queryBluetoothDevices() {
     if (extra.btRequest.valid()) return;
     extra.btLoading = true;
     const HWND notify = hwnd;
-    extra.btRequest = std::async(std::launch::async, [notify]() {
+    extra.btRequest = launchSlowAsync([notify]() {
         winrt::init_apartment();
         std::vector<BluetoothDeviceInfo> devices;
         std::unordered_map<ULONGLONG, size_t> byAddr;
@@ -481,7 +481,7 @@ void Dock::toggleBluetoothDevice(size_t index) {
     extra.btBusyAddress = dev.address;
     extra.btBusyConnect = wantConnect;
     const HWND notify = hwnd;
-    extra.btActionRequest = std::async(std::launch::async, [dev, wantConnect, notify]() -> BtActionResult {
+    extra.btActionRequest = launchSlowAsync([dev, wantConnect, notify]() -> BtActionResult {
         winrt::init_apartment();
         BtActionResult res;
         res.address = dev.address;

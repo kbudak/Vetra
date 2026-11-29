@@ -99,8 +99,17 @@ void Dock::refreshDisplayTiming() {
 }
 
 void Dock::startAnimTimer() {
-    if (!hwnd || animTimerActive) return;
-    lastAnimTickMs = animNowMs();
+    if (!hwnd) return;
+    const double nowMs = animNowMs();
+    if (animTimerActive) {
+        // Self-heal if a waitable timer wakeup was ever delayed or lost past deadline.
+        if (animationTimer && nowMs > nextAnimTickMs + 250.0) {
+            nextAnimTickMs = nowMs + animationPeriodMs;
+            armAnimTimer();
+        }
+        return;
+    }
+    lastAnimTickMs = nowMs;
     nextAnimTickMs = lastAnimTickMs + animationPeriodMs;
     animTimerActive = true;
     armAnimTimer();
@@ -130,11 +139,30 @@ void Dock::stopAnimTimer() {
 
 BOOL Dock::nextMessage(MSG& msg) {
     while (animationTimer) {
+        if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            // Even under high-frequency input (e.g. 1000Hz WM_MOUSEMOVE), step one frame on schedule.
+            // armAnimTimer() pushes nextAnimTickMs strictly into the future so input is never starved.
+            if (msg.message != WM_QUIT && animTimerActive && animNowMs() >= nextAnimTickMs) {
+                nextAnimTickMs += animationPeriodMs;
+                animateFrame();
+                if (animTimerActive) armAnimTimer();
+            }
+            return msg.message != WM_QUIT;
+        }
+        if (animTimerActive && animNowMs() >= nextAnimTickMs) {
+            nextAnimTickMs += animationPeriodMs;
+            animateFrame();
+            if (animTimerActive) armAnimTimer();
+            continue;
+        }
         const HANDLE timer = animTimerActive ? animationTimer : nullptr;
         const DWORD ready = MsgWaitForMultipleObjectsEx(timer ? 1 : 0, timer ? &timer : nullptr,
             INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (ready == WAIT_FAILED) return -1;
         if (timer && ready == WAIT_OBJECT_0) {
+            // The one-shot auto-reset waitable timer just transitioned to non-signaled.
+            // Always run the frame and re-arm BEFORE returning any queued message so
+            // animTimerActive can never stall permanently with an unarmed timer.
             nextAnimTickMs += animationPeriodMs;
             animateFrame();
             if (animTimerActive) armAnimTimer();
@@ -274,7 +302,9 @@ void Dock::animateFrame() {
 
 void Dock::updateVisibilityTimer() {
     if (!hwnd) return;
-    const UINT period = (model.autoHides() || (panel && page == AppMenu)) ? 50 : 400;
+    const bool unfocusedPanel = panel && !sheetClosing && !modal &&
+        !(page == ChromeWindows && chromeHoverPanel) && GetForegroundWindow() != panel;
+    const UINT period = (model.autoHides() || (panel && page == AppMenu) || unfocusedPanel) ? 50 : 400;
     if (visibilityInterval != period && SetTimer(hwnd, 3, period, nullptr)) visibilityInterval = period;
 }
 
@@ -657,12 +687,23 @@ void CALLBACK windowWinEventProc(HWINEVENTHOOK, DWORD event, HWND window, LONG i
         return;
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid == GetCurrentProcessId()) return;
-    if (event == EVENT_OBJECT_DESTROY) std::erase(gWindowHookDock->chromeWindowOrder, window);
-    if (event != EVENT_OBJECT_DESTROY && event != EVENT_OBJECT_HIDE && event != EVENT_OBJECT_CLOAKED) {
+    if (!pid || pid == GetCurrentProcessId()) return;
+    if (event == EVENT_OBJECT_DESTROY) {
+        std::erase(gWindowHookDock->chromeWindowOrder, window);
+    } else if (event != EVENT_OBJECT_HIDE && event != EVENT_OBJECT_CLOAKED) {
         if (GetAncestor(window, GA_ROOT) != window) return;
         const LONG_PTR ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
         if (ex & WS_EX_TOOLWINDOW) return;
+        if (GetWindow(window, GW_OWNER) && !(ex & WS_EX_APPWINDOW)) return;
+        wchar_t cls[48]{};
+        if (GetClassNameW(window, cls, ARRAYSIZE(cls)) > 0) {
+            if (wcscmp(cls, L"#32768") == 0 || wcscmp(cls, L"SysShadow") == 0 ||
+                wcscmp(cls, L"tooltips_class32") == 0 ||
+                wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+                wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+                wcscmp(cls, L"IME") == 0 || wcscmp(cls, L"MSCTFIME UI") == 0)
+                return;
+        }
     }
     gWindowHookDock->scheduleWindowSync();
 }
@@ -694,7 +735,7 @@ void Dock::stopWindowHook() {
 void Dock::scheduleWindowSync() {
     if (hwnd && !windowSyncScheduled) {
         windowSyncScheduled = true;
-        SetTimer(hwnd, WindowSyncTick, 35, nullptr);
+        SetTimer(hwnd, WindowSyncTick, 60, nullptr);
     }
 }
 
@@ -742,6 +783,11 @@ bool Dock::initialize() {
     appImages.assign(model.shortcuts.size(), {});
     refreshOpenWindows();
     refreshMonitors();
+    initBgPool();
+    bar.d.warmTarget();
+    sheet.d.warmTarget();
+    if (model.hideTaskbar) shellTaskbar.start(true);
+    else shellTaskbar.restoreIfOrphaned();
     hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | (model.topmost ? WS_EX_TOPMOST : 0), DockClass, L"Vetra",
         WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, this);
     if (!hwnd) return false;
@@ -760,8 +806,6 @@ bool Dock::initialize() {
     if (cpu >= 0) cpuAnim.snap(static_cast<float>(cpu));
     ramAnim.snap(static_cast<float>(ram));
     if (battery >= 0) batteryAnim.snap(static_cast<float>(battery));
-    if (model.hideTaskbar) shellTaskbar.start(true);
-    else shellTaskbar.restoreIfOrphaned();
     position();
     refreshAppImages();
     requestWindowIcons();
@@ -770,6 +814,7 @@ bool Dock::initialize() {
     return true;
 }
 void Dock::tray(bool add) {
+    if (!FindWindowW(L"Shell_TrayWnd", nullptr)) return;
     NOTIFYICONDATAW icon{sizeof(icon)};
     icon.hWnd = hwnd; icon.uID = 1; icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     icon.uCallbackMessage = TrayMessage; icon.hIcon = appIcon;
@@ -1304,7 +1349,7 @@ void Dock::open(int id, float x, bool focus) {
         close();
         return;
     }
-    if (id != SystemTray && page == SystemTray && trayAction != TrayAction::LeftClick && trayAction != TrayAction::ExecuteMenu && trayBusy()) stopTraySync();
+    if (id != SystemTray && page == SystemTray && trayAction != TrayAction::LeftClick && trayAction != TrayAction::ExecuteMenu && (trayBusy() || trayCaptureInFlight)) stopTraySync();
     page = id; listOffset = 0;
     if (id == Usage) {
         usageWeek = false;
@@ -1327,7 +1372,7 @@ void Dock::open(int id, float x, bool focus) {
     if (id == NotificationCenter) refreshNotifications(true);
     if (id == NetworkPanel) { sampleNetworkFast(); refreshWifi(true, true); queryRadios(); }
     if (id == Volume) refreshAudioEndpoints();
-    if (id == Git) branch = currentBranch(model.repo);
+    if (id == Git) refreshBranchAsync();
     if (typingTool) loadApps();
     if (id == Recent) loadRecentFiles();
     if (id == RecycleBin) refreshRecycleBin();
@@ -1338,6 +1383,14 @@ void Dock::open(int id, float x, bool focus) {
     if (id == Capture || id == OpenWindows) refreshOpenWindows();
     if (id == KeyboardLang) sampleKeyboardLayout();
     if (id == MicControl) refreshMicEndpoints();
+    if (id == AiLimits || id == AiLimitsTriple || id == ClaudeUsage || id == ClaudePlanUsage ||
+        id == ChatGptUsage || id == GeminiUsage) {
+        const ULONGLONG nowTick = GetTickCount64();
+        if (!extra.claudeLiveAt || nowTick + 35000ULL >= extra.claudeLiveAt) extra.claudeLiveAt = 0;
+        if (!extra.codexLiveAt || nowTick + 35000ULL >= extra.codexLiveAt) extra.codexLiveAt = 0;
+        if (!extra.antigravityAt || nowTick + 35000ULL >= extra.antigravityAt) extra.antigravityAt = 0;
+        extra.proLocalAt = 0;
+    }
     if (id == Quick || id == Storage || id == NetworkWidget || id == Volume ||
         id == Power || id == MicControl || weatherWidget(id) || marketWidget(id) || proWidget(id)) sampleExtras(true);
     if (id == Temperature) sample();
@@ -1357,7 +1410,7 @@ void Dock::open(int id, float x, bool focus) {
     menuHoverVisible = false;
     openingSheet = true;
     positionSheet(reopening);
-    ShowWindow(panel, SW_SHOWNOACTIVATE);
+    ShowWindow(panel, focus ? SW_SHOW : SW_SHOWNOACTIVATE);
     if (page == ChromeWindows) syncWindowPreviewOverlays();
     else clearWindowPreviewOverlays();
     if (focus) SetForegroundWindow(panel);
@@ -1372,7 +1425,7 @@ void Dock::close() {
     if (opacitySliderDrag) { opacitySliderDrag = false; ReleaseCapture(); }
     if (dragSource >= 0) { dragSource = dragTarget = -1; ReleaseCapture(); }
     if (sheetClosing) return;
-    if (page == SystemTray && trayAction != TrayAction::LeftClick && trayAction != TrayAction::ExecuteMenu && trayBusy()) stopTraySync();
+    if (page == SystemTray && trayAction != TrayAction::LeftClick && trayAction != TrayAction::ExecuteMenu && (trayBusy() || trayCaptureInFlight)) stopTraySync();
     RECT current{};
     if (IsWindowVisible(panel) && motionEnabled() && GetWindowRect(panel, &current)) {
         sheetClosing = true;
@@ -1393,7 +1446,7 @@ void Dock::close() {
 void Dock::closeSheet(bool redrawBar) {
     clearWindowPreviewOverlays();
     if (!panel) return;
-    if (page == SystemTray && trayAction != TrayAction::LeftClick && trayAction != TrayAction::ExecuteMenu && trayBusy()) stopTraySync();
+    if (page == SystemTray && trayAction != TrayAction::LeftClick && trayAction != TrayAction::ExecuteMenu && (trayBusy() || trayCaptureInFlight)) stopTraySync();
     sheetClosing = false;
     sheetMotionMs = 0.0;
     sheetContentMs = 0.0;
@@ -1410,6 +1463,10 @@ void Dock::closeSheet(bool redrawBar) {
     page = -1;
     timerInput.reset();
     sheet.hits.clear(); sheet.hwnd = nullptr;
+    sheet.d.window = nullptr;
+    sheet.d.layerOpacity = 255;
+    sheet.d.presentedOpacity = 0;
+    sheet.d.pixelsNeedUpload = true;
     sheet.resetMotion(); sheet.tracking = false;
     contextWindow = nullptr;
     contextWindows.clear();
@@ -1434,8 +1491,26 @@ void Dock::changed(bool layout) {
     if (layout) position();
     else { paintBar(); if (panel) paintSheet(); }
 }
+void Dock::refreshBranchAsync() {
+    if (extra.branchRequest.valid()) return;
+    const Text repo = model.repo;
+    if (repo.empty()) { branch.clear(); return; }
+    extra.branchRequestRepo = repo;
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
+    try {
+        extra.branchRequest = launchAsync([repo, notify, stop]() -> Text {
+            if (stop && stop->load()) return {};
+            auto b = currentBranch(repo);
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return b;
+        });
+    } catch (const std::exception&) {}
+}
+
 static ULONGLONG fileValue(FILETIME ft) { return (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime; }
 void Dock::sample() {
+    requestCpuUtilitySampleAsync();
     const int pdhCpu = readCpuUtilityPct();
     if (pdhCpu >= 0) {
         cpu = pdhCpu;
@@ -1460,7 +1535,7 @@ void Dock::sample() {
         extra.plugged = power.ACLineStatus == 1;
         extra.batteryMinutes = power.BatteryLifeTime == DWORD(-1) ? -1 : static_cast<int>(power.BatteryLifeTime / 60);
     }
-    if (shown(Git) || page == Git) branch = currentBranch(model.repo);
+    if (shown(Git) || page == Git) refreshBranchAsync();
     syncMeterTargets();
 }
 static bool coversMonitor(const RECT& frame, const RECT& monitor) {
@@ -2318,9 +2393,25 @@ void Dock::systemShortcut(WORD key, bool control) {
 
 void Dock::launch(const Text& target, const Text& dir) {
     if (target.empty()) return;
-    auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(panel ? panel : hwnd, L"open", target.c_str(), nullptr,
-        dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL));
-    if (result <= 32) report(L"Bağlantı veya uygulama açılamadı.");
+    AllowSetForegroundWindow(ASFW_ANY);
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
+    try {
+        postBgTask([target, dir, notify, stop] {
+            const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            SHELLEXECUTEINFOW info{sizeof(info)};
+            info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+            info.lpVerb = L"open";
+            info.lpFile = target.c_str();
+            info.lpDirectory = dir.empty() ? nullptr : dir.c_str();
+            info.nShow = SW_SHOWNORMAL;
+            const bool ok = ShellExecuteExW(&info) != FALSE;
+            if (SUCCEEDED(comHr)) CoUninitialize();
+            if (!ok && notify && (!stop || !stop->load())) PostMessageW(notify, LaunchFailedMsg, 0, 0);
+        });
+    } catch (const std::exception&) {
+        report(L"Bağlantı veya uygulama açılamadı.");
+    }
 }
 void Dock::changeVolumeAt(float x, bool dragging, bool commit) {
     if (extra.volume < 0) return;
@@ -2879,9 +2970,11 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             paintSheet();
         }
         return 0;
-    case WM_ACTIVATE:
-        if (!isBar && w == panel && !openingSheet && !sheetClosing && !modal && !trayBusy() && LOWORD(wp) == WA_INACTIVE) {
-            const HWND target = reinterpret_cast<HWND>(lp);
+    case WM_ACTIVATE: {
+        const HWND target = reinterpret_cast<HWND>(lp);
+        const bool trayKeepOpen = (page == SystemTray) &&
+            (trayBusy() || (trayCaptureInFlight && (!target || isTrayShellWindow(target))));
+        if (!isBar && w == panel && !openingSheet && !sheetClosing && !modal && !trayKeepOpen && LOWORD(wp) == WA_INACTIVE) {
             if (target != bar.hwnd && target != panel) {
                 if (dockEditMode) { dockEditMode = false; dockEditSpring.snap(0.f); KillTimer(hwnd, 4); position(); }
                 close();
@@ -2895,6 +2988,7 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    }
     case WM_TIMER:
         if (isOwner && wp == ChromePreviewTick) updateChromePreviews();
         if (isOwner && wp == ChromeHoverTick) updateChromeHover();
@@ -2936,19 +3030,15 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, WarmupTick);
             prewarmTrayCaches();
             if (const auto stop = extra.proStop) {
-                std::thread([stop] {
-                    struct BgPriGuard {
-                        bool active = false;
-                        BgPriGuard() noexcept { active = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != FALSE); }
-                        ~BgPriGuard() { if (active) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END); }
-                    } bgGuard;
+                postBgTask([stop] {
+                    for (int i = 0; i < 12 && !stop->load(); ++i) Sleep(50);
                     if (stop->load()) return;
                     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                     if (SUCCEEDED(comHr) || comHr == RPC_E_CHANGED_MODE) {
                         prewarmJumpListIndex();
                         if (SUCCEEDED(comHr)) CoUninitialize();
                     }
-                }).detach();
+                }, true);
             }
         }
         if (isOwner && wp == SessionTimerTick) {
@@ -2962,7 +3052,13 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 (changed || (motionEnabled() && active))) paintSheet();
             if (!active) KillTimer(hwnd, SessionTimerTick);
         }
-        if (isOwner && wp == 1) tick();
+        if (isOwner && wp == 1) {
+            if (animTimerActive && animationTimer && animNowMs() > nextAnimTickMs + 250.0) {
+                nextAnimTickMs = animNowMs() + animationPeriodMs;
+                armAnimTimer();
+            }
+            tick();
+        }
         if (isOwner && wp == 3) {
             updateVisibility();
             const auto stamp = GetTickCount64();
@@ -2972,7 +3068,10 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 extra.mediaProgressPaintAt = stamp + 250;
                 paintBar();
             }
-            if (page == AppMenu && panel && !sheetClosing && !modal && GetForegroundWindow() != panel &&
+            const bool trayKeepOpen = (page == SystemTray) && (trayBusy() || trayCaptureInFlight);
+            const bool hoverPanel = (page == ChromeWindows && chromeHoverPanel);
+            if (panel && !sheetClosing && !modal && !openingSheet && !trayKeepOpen && !hoverPanel &&
+                GetForegroundWindow() != panel &&
                 ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) {
                 POINT p{};
                 RECT popup{}, dock{};
@@ -3012,13 +3111,16 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case AsyncWake: if (isOwner) tick(false); return 0;
     case StartupDeferred: if (isOwner) completeDeferredStartup(); return 0;
     case LaunchFailedMsg: if (isOwner) report(L"Uygulama veya dosya açılamadı."); return 0;
+    case TrayWorkerMsg: if (isOwner) pollTrayWorker(); return 0;
     case WM_CLOSE: if (isOwner) DestroyWindow(w); else if (!isBar) close(); return 0;
     case WM_DESTROY:
         if (isOwner) {
+            if (extra.proStop) extra.proStop->store(true);
+            stopProPdh();
+            stopBgPool();
             reservations.clear();
             RevokeDragDrop(hwnd);
             destroyMonitorDocks();
-            if (extra.proStop) extra.proStop->store(true);
             if (extra.usageDirty) model.save();
             stopAnimTimer();
             if (animationTimer) { CloseHandle(animationTimer); animationTimer = nullptr; }

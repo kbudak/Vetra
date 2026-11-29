@@ -209,7 +209,7 @@ void Dock::loadApps() {
     installedAt = stamp;
     const HWND notify = hwnd;
     const auto stop = extra.proStop;
-    installedRequest = std::async(std::launch::async, [notify, stop] {
+    installedRequest = launchAsync([notify, stop] {
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return std::vector<Shortcut>{};
         auto result = readInstalledApps(stop);
         CoUninitialize();
@@ -836,7 +836,7 @@ void Dock::showAppMenu(Shortcut app, float x, HWND window, std::shared_ptr<Gdipl
         const HWND notify = hwnd;
         const auto stop = extra.proStop;
         try {
-            std::thread([gen, cacheKey, appCopy, windowsCopy, notify, stop] {
+            postBgTask([gen, cacheKey, appCopy, windowsCopy, notify, stop] {
                 if (stop && stop->load()) return;
                 JumpListData data;
                 const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -856,7 +856,7 @@ void Dock::showAppMenu(Shortcut app, float x, HWND window, std::shared_ptr<Gdipl
                         gJumpPending = Dock::JumpListResult{gen, cacheKey, std::move(data)};
                 }
                 if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
-            }).detach();
+            });
         } catch (const std::exception&) {
             contextJumpLoading = false;
         }
@@ -909,7 +909,7 @@ void Dock::launchJumpItem(const JumpItem& item) {
     const Text workingDir = item.workingDir;
     const std::vector<BYTE> pidlBytes = item.pidlBytes;
 
-    std::thread([aumid, targetPath, args, workingDir, pidlBytes, notify, stop] {
+    postBgTask([aumid, targetPath, args, workingDir, pidlBytes, notify, stop] {
         const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         bool ok = false;
 
@@ -944,7 +944,7 @@ void Dock::launchJumpItem(const JumpItem& item) {
 
         if (SUCCEEDED(comHr)) CoUninitialize();
         if (!ok && notify && (!stop || !stop->load())) PostMessageW(notify, LaunchFailedMsg, 0, 0);
-    }).detach();
+    });
 }
 
 void Dock::closeAppWindows(const std::vector<HWND>& windows) {
@@ -987,7 +987,7 @@ void Dock::launchShortcut(const Shortcut& app) {
     const auto stop = extra.proStop;
     const Text target = app.target;
     const Text identity = app.identity;
-    std::thread([target, identity, notify, stop] {
+    postBgTask([target, identity, notify, stop] {
         const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         bool ok = false;
 
@@ -1035,7 +1035,7 @@ void Dock::launchShortcut(const Shortcut& app) {
 
         if (SUCCEEDED(comHr)) CoUninitialize();
         if (!ok && notify && (!stop || !stop->load())) PostMessageW(notify, LaunchFailedMsg, 0, 0);
-    }).detach();
+    });
 }
 
 void Dock::loadRecentFiles() {
@@ -1068,8 +1068,18 @@ void Dock::loadRecentFiles() {
 }
 
 void Dock::refreshRecycleBin() {
-    SHQUERYRBINFO status{sizeof(status)};
-    recycleItems = SUCCEEDED(SHQueryRecycleBinW(nullptr, &status)) ? status.i64NumItems : -1;
+    if (extra.recycleRequest.valid()) return;
+    const HWND notify = hwnd;
+    const auto stop = extra.proStop;
+    try {
+        extra.recycleRequest = launchAsync([notify, stop]() -> LONGLONG {
+            if (stop && stop->load()) return -1;
+            SHQUERYRBINFO status{sizeof(status)};
+            const LONGLONG count = SUCCEEDED(SHQueryRecycleBinW(nullptr, &status)) ? status.i64NumItems : -1;
+            if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+            return count;
+        });
+    } catch (const std::exception&) {}
 }
 
 void Dock::runTool(const Text& input) {

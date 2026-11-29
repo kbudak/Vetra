@@ -27,9 +27,11 @@ struct DwmThumbSlot {
     HWND source{};
     HTHUMBNAIL thumb{};
     RECT lastRect{};
+    int lastThumbW = 0, lastThumbH = 0;
     BYTE lastAlpha = 0;
     bool visible = false;
     bool dwmOk = false;
+    bool thumbUpdated = false;
 };
 
 std::vector<PreviewOverlaySpec> gOverlaySpecs;
@@ -88,9 +90,12 @@ void destroyThumbSlot(DwmThumbSlot& slot) {
     slot.owner = nullptr;
     slot.source = nullptr;
     slot.lastRect = {};
+    slot.lastThumbW = 0;
+    slot.lastThumbH = 0;
     slot.lastAlpha = 0;
     slot.visible = false;
     slot.dwmOk = false;
+    slot.thumbUpdated = false;
 }
 
 std::shared_ptr<Gdiplus::Bitmap> lookupPreviewCache(HWND window) {
@@ -267,6 +272,7 @@ void Dock::syncWindowPreviewOverlays(const POINT* origin) {
             }
             slot.source = spec.source;
             slot.dwmOk = false;
+            slot.thumbUpdated = false;
             if (SUCCEEDED(DwmRegisterThumbnail(slot.host, spec.source, &slot.thumb)) && slot.thumb) {
                 slot.dwmOk = true;
             }
@@ -305,13 +311,19 @@ void Dock::syncWindowPreviewOverlays(const POINT* origin) {
             slot.visible = true;
         }
 
-        DWM_THUMBNAIL_PROPERTIES props{};
-        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-        props.rcDestination = {0, 0, tw, th};
-        props.opacity = 255;
-        props.fVisible = TRUE;
-        props.fSourceClientAreaOnly = FALSE;
-        DwmUpdateThumbnailProperties(slot.thumb, &props);
+        if (!slot.thumbUpdated || slot.lastThumbW != tw || slot.lastThumbH != th) {
+            DWM_THUMBNAIL_PROPERTIES props{};
+            props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+            props.rcDestination = {0, 0, tw, th};
+            props.opacity = 255;
+            props.fVisible = TRUE;
+            props.fSourceClientAreaOnly = FALSE;
+            if (SUCCEEDED(DwmUpdateThumbnailProperties(slot.thumb, &props))) {
+                slot.lastThumbW = tw;
+                slot.lastThumbH = th;
+                slot.thumbUpdated = true;
+            }
+        }
     }
 }
 
@@ -560,7 +572,7 @@ void Dock::updateChromePreviews() {
                 targets.push_back({card.window, card.title});
             }
             if (!targets.empty()) {
-                chromePreviewRead = std::async(std::launch::async, [targets = std::move(targets)]() mutable {
+                chromePreviewRead = launchAsync([targets = std::move(targets)]() mutable {
                     for (auto& card : targets) card.preview = captureWindowPreview(card.window);
                     return targets;
                 });
