@@ -548,16 +548,18 @@ void Dock::refreshChromeWindows() {
 void Dock::updateChromePreviews() {
     bool painted = false;
     if (chromePreviewRead.valid() && chromePreviewRead.wait_for(0ms) == std::future_status::ready) {
-        for (auto& capture : chromePreviewRead.get()) {
-            if (!capture.preview) continue;
-            const auto current = std::find_if(chromeWindows.begin(), chromeWindows.end(), [&](const WindowPreview& entry) {
-                return entry.window == capture.window;
-            });
-            if (current != chromeWindows.end()) {
-                current->preview = std::move(capture.preview);
-                painted = true;
+        try {
+            for (auto& capture : chromePreviewRead.get()) {
+                if (!capture.preview) continue;
+                const auto current = std::find_if(chromeWindows.begin(), chromeWindows.end(), [&](const WindowPreview& entry) {
+                    return entry.window == capture.window;
+                });
+                if (current != chromeWindows.end()) {
+                    current->preview = std::move(capture.preview);
+                    painted = true;
+                }
             }
-        }
+        } catch (const std::exception&) {}
     }
     if (panel && page == ChromeWindows && !sheetClosing) {
         if (painted) paintSheet();

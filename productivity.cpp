@@ -80,13 +80,17 @@ bool Dock::tickProductivity(ULONGLONG stamp) {
     bool dirty = false;
     if (extra.exchangeRequest.valid() &&
         extra.exchangeRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        const auto result = extra.exchangeRequest.get();
-        if (result.from == model.currencyFrom && result.to == model.currencyTo) {
-            if (result.rate > 0 || extra.exchange.from != result.from || extra.exchange.to != result.to)
-                extra.exchange = result;
-            extra.exchangeAt = stamp + (result.rate > 0 ? 900000 : 60000);
-            dirty = true;
-        } else extra.exchangeAt = 0;
+        try {
+            const auto result = extra.exchangeRequest.get();
+            if (result.from == model.currencyFrom && result.to == model.currencyTo) {
+                if (result.rate > 0 || extra.exchange.from != result.from || extra.exchange.to != result.to)
+                    extra.exchange = result;
+                extra.exchangeAt = stamp + (result.rate > 0 ? 900000 : 60000);
+            } else extra.exchangeAt = 0;
+        } catch (const std::exception&) {
+            extra.exchangeAt = stamp + 60000;
+        }
+        dirty = true;
     }
     if (visible(Currency)) requestCurrency();
 

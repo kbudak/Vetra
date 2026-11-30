@@ -70,29 +70,8 @@ struct BgLane {
         if (!task || stopping.load(std::memory_order_acquire)) return;
         {
             std::lock_guard lk(mu);
-            if (stopping.load(std::memory_order_acquire)) return;
-            if (!started) {
-                started = true;
-                for (int i = 0; i < 4; ++i) {
-                    std::thread([this] {
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                        for (;;) {
-                            std::function<void()> job;
-                            {
-                                std::unique_lock lock(mu);
-                                cv.wait(lock, [this] {
-                                    return stopping.load(std::memory_order_acquire) || !queue.empty();
-                                });
-                                if (stopping.load(std::memory_order_acquire)) return;
-                                job = std::move(queue.front());
-                                queue.pop_front();
-                            }
-                            try { if (job) job(); } catch (...) {}
-                        }
-                    }).detach();
-                }
-            }
-            if (queue.size() < 256) queue.push_back(std::move(task));
+            if (!started || stopping.load(std::memory_order_acquire) || queue.size() >= 256) return;
+            queue.push_back(std::move(task));
         }
         cv.notify_one();
     }
@@ -2909,7 +2888,7 @@ void Dock::toggleTile(int id) {
 }
 bool Dock::tickExtras(ULONGLONG stamp, const SYSTEMTIME& local) {
     bool dirty = tickProductivity(stamp);
-    pollTrayCapture();
+    pollTrayWorker();
     pollAppImages();
     pollInstalledAppImages();
     pollJumpList();
@@ -3050,18 +3029,20 @@ bool Dock::tickExtras(ULONGLONG stamp, const SYSTEMTIME& local) {
         requestWindowIcons();
     }
     if (extra.mediaRequest.valid() && extra.mediaRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        auto state = extra.mediaRequest.get();
-        const bool hadTitle = !extra.media.title.empty();
-        const bool hasTitle = !state.title.empty();
-        const bool mediaChanged = state.title != extra.media.title || state.artist != extra.media.artist ||
-            state.playing != extra.media.playing || state.cover != extra.media.cover ||
-            state.canPrev != extra.media.canPrev || state.canNext != extra.media.canNext ||
-            state.canSeek != extra.media.canSeek || state.durationTicks != extra.media.durationTicks ||
-            std::abs(state.progress(stamp) - extra.media.progress(stamp)) > .002f;
-        extra.media = std::move(state);
-        if (panel && page == Quick && extra.quickSub == QuickSubPanel::Main && hadTitle != hasTitle) {
-            positionSheet();
-        } else dirty |= mediaChanged;
+        try {
+            auto state = extra.mediaRequest.get();
+            const bool hadTitle = !extra.media.title.empty();
+            const bool hasTitle = !state.title.empty();
+            const bool mediaChanged = state.title != extra.media.title || state.artist != extra.media.artist ||
+                state.playing != extra.media.playing || state.cover != extra.media.cover ||
+                state.canPrev != extra.media.canPrev || state.canNext != extra.media.canNext ||
+                state.canSeek != extra.media.canSeek || state.durationTicks != extra.media.durationTicks ||
+                std::abs(state.progress(stamp) - extra.media.progress(stamp)) > .002f;
+            extra.media = std::move(state);
+            if (panel && page == Quick && extra.quickSub == QuickSubPanel::Main && hadTitle != hasTitle) {
+                positionSheet();
+            } else dirty |= mediaChanged;
+        } catch (const std::exception&) {}
     }
     if (extra.mediaActionRequest.valid() && extra.mediaActionRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try { extra.mediaActionRequest.get(); } catch (const std::exception&) {}
@@ -3194,7 +3175,8 @@ bool Dock::tickExtras(ULONGLONG stamp, const SYSTEMTIME& local) {
         extra.usageSaved = stamp;
     }
     if (extra.weatherRequest.valid() && extra.weatherRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        auto result = extra.weatherRequest.get();
+        std::optional<Forecast> result;
+        try { result = extra.weatherRequest.get(); } catch (const std::exception&) {}
         if (extra.requestedCity == model.weatherCity) {
             extra.weatherError = !result;
             if (result) { extra.forecast = std::move(result); animateWidgets(); }

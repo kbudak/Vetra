@@ -5,7 +5,8 @@
 #include <mmsystem.h>
 #include <oleacc.h>
 #include <shlobj.h>
-#include <tlhelp32.h>
+#include <shlwapi.h>
+#include <string_view>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
@@ -51,28 +52,20 @@ struct ScopedBackgroundPriority {
 
 struct CloakedMenuRecord {
     HWND hwnd{};
-    LONG_PTR origEx = 0;
     RECT origRect{};
-    bool changedEx = false;
-    bool changedRgn = false;
-    bool movedOffscreen = false;
     bool executed = false;
     ULONGLONG dismissStartedAt = 0;
     int dismissRetries = 0;
 };
 
-HWND gCloakedOverflow = nullptr;
-bool gRestoreLayered = false;
-bool gRestoreOverflowRgn = false;
-LONG_PTR gOrigExStyle = 0;
 std::mutex gCloakMutex;
+HWND gOverflowPlacementHwnd = nullptr;
+RECT gOverflowPlacement{};
 std::vector<CloakedMenuRecord> gCloakedMenus;
 std::vector<CloakedMenuRecord> gDeferredUncloakMenus;
 std::mutex gOverflowEventMutex;
 HANDLE gOverflowReadyEvent = nullptr;
 HANDLE gPopupReadyEvent = nullptr;
-std::mutex gWarmupTrayMutex;
-std::optional<std::vector<TrayItem>> gWarmupTrayItems;
 
 // Laser-focused WinEvent guard thread:
 //  - Overflow containment hooks ONLY explorerPid (zero global EVENT_OBJECT_LOCATIONCHANGE storm!)
@@ -89,7 +82,6 @@ std::atomic<bool> gGuardHideTaskbar{false};
 std::atomic<HWND> gGuardNotifyHwnd{nullptr};
 std::atomic<HWND> gGuardPanelHwnd{nullptr};
 std::atomic<HWND> gGuardDetectedMenu{nullptr};
-std::atomic<HWND> gGuardLastOverflow{nullptr};
 std::atomic<ULONGLONG> gOverflowWatchUntil{0};
 std::mutex gGuardFilterMutex;
 std::unordered_set<HWND> gGuardPreVisible;
@@ -174,48 +166,45 @@ HWND findWin32MenuForHandle(HMENU target, HWND exclude = nullptr) {
 
 bool isOnAnyMonitor(const RECT& rc);
 
-void moveOverflowOffscreen(HWND overflow, bool async = false) {
+void moveOverflowOffscreen(HWND overflow) {
     if (!overflow || !IsWindow(overflow)) return;
     const int offX = GetSystemMetrics(SM_XVIRTUALSCREEN) - 4000;
     const int offY = GetSystemMetrics(SM_YVIRTUALSCREEN) - 4000;
-    RECT rc{};
-    if (!GetWindowRect(overflow, &rc) || rc.left != offX || rc.top != offY) {
-        const UINT flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING |
-            (async ? SWP_ASYNCWINDOWPOS : 0u);
-        SetWindowPos(overflow, HWND_BOTTOM, offX, offY, 0, 0, flags);
-    }
-    // For legacy non-DComp NotifyIconOverflowWindow, also suppress GDI rendering.
-    const LONG_PTR ex = GetWindowLongPtrW(overflow, GWL_EXSTYLE);
-    constexpr LONG_PTR kNoRedir = 0x00200000L;
-    if ((ex & kNoRedir) == 0) {
+    RECT rect{};
+    if (!GetWindowRect(overflow, &rect) || (rect.left == offX && rect.top == offY)) return;
+    if (IsWindowVisible(overflow) && MonitorFromRect(&rect, MONITOR_DEFAULTTONULL)) {
         std::lock_guard lock(gCloakMutex);
-        if (!gRestoreOverflowRgn) {
-            if (HRGN empty = CreateRectRgn(0, 0, 0, 0)) {
-                if (SetWindowRgn(overflow, empty, FALSE)) {
-                    gCloakedOverflow = overflow;
-                    gRestoreOverflowRgn = true;
-                } else {
-                    DeleteObject(empty);
-                }
-            }
-        }
+        gOverflowPlacementHwnd = overflow;
+        gOverflowPlacement = rect;
     }
+    SetWindowPos(overflow, nullptr, offX, offY, 0, 0, SWP_ASYNCWINDOWPOS |
+        SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+}
+
+void restoreWindowsOverflowPosition(HWND overflow, HWND taskbar) {
+    RECT rect{};
+    if (!GetWindowRect(overflow, &rect) || MonitorFromRect(&rect, MONITOR_DEFAULTTONULL)) return;
+
+    RECT original{};
+    {
+        std::lock_guard lock(gCloakMutex);
+        if (gOverflowPlacementHwnd == overflow) original = gOverflowPlacement;
+    }
+    if (!MonitorFromRect(&original, MONITOR_DEFAULTTONULL)) {
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY), &monitor)) return;
+        const int width = rect.right - rect.left;
+        const int height = rect.bottom - rect.top;
+        original.left = std::max(monitor.rcWork.left, monitor.rcWork.right - width - 12);
+        original.top = std::max(monitor.rcWork.top, monitor.rcWork.bottom - height - 52);
+    }
+    SetWindowPos(overflow, HWND_TOP, original.left, original.top, 0, 0, SWP_ASYNCWINDOWPOS |
+        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
 }
 
 void safeSetForeground(HWND target) {
-    if (!target || !IsWindow(target) || !IsWindowVisible(target)) return;
-    if (GetForegroundWindow() == target) return;
-    AllowSetForegroundWindow(ASFW_ANY);
-    if (SetForegroundWindow(target) && GetForegroundWindow() == target) return;
-    const HWND fg = GetForegroundWindow();
-    const DWORD myTid = GetCurrentThreadId();
-    const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    bool attFg = false;
-    if (fgTid && fgTid != myTid) attFg = AttachThreadInput(myTid, fgTid, TRUE) != FALSE;
+    if (!target || !IsWindowVisible(target) || GetForegroundWindow() == target) return;
     SetForegroundWindow(target);
-    BringWindowToTop(target);
-    // ALWAYS detach immediately before any COM/UIA or synchronous cross-process calls!
-    if (attFg) AttachThreadInput(myTid, fgTid, FALSE);
 }
 
 bool tryInvoke(IUIAutomationElement* element);
@@ -227,7 +216,7 @@ void dismissOverflowWindow(HWND overflow, HWND foregroundRestore = nullptr,
                            bool preserveForeground = false,
                            IUIAutomationElement* cachedChevron = nullptr) {
     if (!overflow || !IsWindow(overflow)) return;
-    moveOverflowOffscreen(overflow, true);
+    moveOverflowOffscreen(overflow);
     if (!IsWindowVisible(overflow)) return;
 
     wchar_t cls[64]{};
@@ -251,7 +240,7 @@ void dismissOverflowWindow(HWND overflow, HWND foregroundRestore = nullptr,
 
     ScopedHighResTimer hiRes;
     for (int w = 0; w < 18 && IsWindow(overflow) && IsWindowVisible(overflow); ++w) {
-        moveOverflowOffscreen(overflow, true);
+        moveOverflowOffscreen(overflow);
         Sleep(2);
     }
 
@@ -263,21 +252,21 @@ void dismissOverflowWindow(HWND overflow, HWND foregroundRestore = nullptr,
         esc[1].ki.dwFlags = KEYEVENTF_KEYUP;
         SendInput(ARRAYSIZE(esc), esc, sizeof(INPUT));
         for (int w = 0; w < 16 && IsWindow(overflow) && IsWindowVisible(overflow); ++w) {
-            moveOverflowOffscreen(overflow, true);
+            moveOverflowOffscreen(overflow);
             Sleep(2);
         }
     }
 
     // Final clean fallback: toggle chevron via UIA ONCE so Explorer flips its own IsOpen state to false.
     if (IsWindow(overflow) && IsWindowVisible(overflow)) {
-        moveOverflowOffscreen(overflow, true);
+        moveOverflowOffscreen(overflow);
         bool toggled = cachedChevron && tryInvoke(cachedChevron);
         if (!toggled && uia && taskbar && IsWindow(taskbar)) {
             toggled = invokeTrayOverflowWithUia(uia, taskbar, false, nullptr);
         }
         if (toggled) {
             for (int w = 0; w < 18 && IsWindow(overflow) && IsWindowVisible(overflow); ++w) {
-                moveOverflowOffscreen(overflow, true);
+                moveOverflowOffscreen(overflow);
                 Sleep(2);
             }
         }
@@ -294,7 +283,7 @@ bool isCloakedMenu(HWND w) {
 bool cloakedOrigRect(HWND w, RECT& out) {
     std::lock_guard lock(gCloakMutex);
     const auto it = std::find_if(gCloakedMenus.begin(), gCloakedMenus.end(),
-        [w](const CloakedMenuRecord& r) { return r.hwnd == w && r.movedOffscreen; });
+        [w](const CloakedMenuRecord& r) { return r.hwnd == w; });
     if (it == gCloakedMenus.end()) return false;
     if ((it->origRect.right - it->origRect.left) < 16 || (it->origRect.bottom - it->origRect.top) < 12)
         return false;
@@ -302,101 +291,30 @@ bool cloakedOrigRect(HWND w, RECT& out) {
     return true;
 }
 
-void hideSysShadowWindow(HWND w) {
-    if (!w || !IsWindow(w)) return;
-    if (HRGN empty = CreateRectRgn(0, 0, 0, 0)) {
-        if (!SetWindowRgn(w, empty, FALSE)) DeleteObject(empty);
-    }
-    ShowWindowAsync(w, SW_HIDE);
-}
-
-void cloakMenuWindow(HWND w, bool asyncPos = false) {
-    if (!w || !IsWindow(w)) return;
-    std::lock_guard lock(gCloakMutex);
-    // Remove any stale deferred record for a reused popup HWND before re-cloaking.
-    std::erase_if(gDeferredUncloakMenus, [w](const CloakedMenuRecord& r) { return r.hwnd == w; });
-
-    auto it = std::find_if(gCloakedMenus.begin(), gCloakedMenus.end(),
-        [w](const CloakedMenuRecord& r) { return r.hwnd == w; });
-    CloakedMenuRecord rec{};
-    const bool existed = (it != gCloakedMenus.end());
-    if (existed) rec = *it;
-    else rec.hwnd = w;
-
-    // 1. Empty GDI region suppresses Win32 rendering immediately.
-    if (!rec.changedRgn) {
-        if (HRGN empty = CreateRectRgn(0, 0, 0, 0)) {
-            if (SetWindowRgn(w, empty, FALSE)) rec.changedRgn = true;
-            else DeleteObject(empty);
-        }
-    }
-
-    // 2. Full alpha=0 layered cloaking for non-WS_EX_NOREDIRECTIONBITMAP windows.
-    const LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
-    constexpr LONG_PTR kNoRedir = 0x00200000L; // WS_EX_NOREDIRECTIONBITMAP
-    if (!rec.changedEx && (ex & kNoRedir) == 0) {
-        SetLastError(0);
-        SetWindowLongPtrW(w, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW);
-        if (GetLastError() == 0) {
-            rec.origEx = ex;
-            rec.changedEx = true;
-            SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
-        }
-    } else if (rec.changedEx) {
-        SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
-    }
-
-    // 3. Move offscreen with SWP_NOSENDCHANGING so even WS_EX_NOREDIRECTIONBITMAP
-    // (WinUI 3 / Electron / WebView2 DComp) popups and their DWM shadows never appear on-screen,
-    // while IsWindowVisible, HMENU, and UIA trees remain fully readable.
+void cloakMenuWindow(HWND w, bool = true) {
+    if (!w || !IsWindowVisible(w)) return;
+    RECT rc{};
+    if (!GetWindowRect(w, &rc) || rc.right - rc.left < 16 || rc.bottom - rc.top < 12) return;
     const int offX = GetSystemMetrics(SM_XVIRTUALSCREEN) - 4000;
     const int offY = GetSystemMetrics(SM_YVIRTUALSCREEN) - 4000;
-    RECT curRc{};
-    if (GetWindowRect(w, &curRc)) {
-        const bool validCurSize = (curRc.right - curRc.left) >= 16 && (curRc.bottom - curRc.top) >= 12;
-        const bool hasValidOrig = (rec.origRect.right - rec.origRect.left) >= 16 &&
-            (rec.origRect.bottom - rec.origRect.top) >= 12;
-        if ((!rec.movedOffscreen || !hasValidOrig) && validCurSize &&
-            (curRc.left != offX || curRc.top != offY)) {
-            rec.origRect = curRc;
-        }
-        if (curRc.left != offX || curRc.top != offY) {
-            const UINT flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING |
-                (asyncPos ? SWP_ASYNCWINDOWPOS : 0u);
-            if (SetWindowPos(w, HWND_BOTTOM, offX, offY, 0, 0, flags)) {
-                rec.movedOffscreen = true;
-            }
-        }
-    }
+    if (rc.left == offX && rc.top == offY) return;
 
-    if (rec.changedEx || rec.changedRgn || rec.movedOffscreen) {
-        if (existed) *it = rec;
-        else gCloakedMenus.push_back(rec);
-    }
-}
-
-void restoreMenuRegionForClick(HWND w) {
-    if (!w || !IsWindow(w)) return;
     std::lock_guard lock(gCloakMutex);
-    const auto it = std::find_if(gCloakedMenus.begin(), gCloakedMenus.end(),
-        [w](const CloakedMenuRecord& r) { return r.hwnd == w; });
-    if (it != gCloakedMenus.end() && it->changedRgn) {
-        SetWindowRgn(w, nullptr, FALSE);
-        it->changedRgn = false;
+    auto active = std::find_if(gCloakedMenus.begin(), gCloakedMenus.end(),
+        [w](const CloakedMenuRecord& record) { return record.hwnd == w; });
+    if (active == gCloakedMenus.end()) {
+        std::erase_if(gDeferredUncloakMenus, [w](const CloakedMenuRecord& r) { return r.hwnd == w; });
+        gCloakedMenus.push_back({w, rc});
     }
+    SetWindowPos(w, nullptr, offX, offY, 0, 0, SWP_ASYNCWINDOWPOS | SWP_NOSIZE |
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
 }
 
 void applyRestoreCloakedRecord(const CloakedMenuRecord& rec) {
-    if (!rec.hwnd || !IsWindow(rec.hwnd)) return;
-    if (rec.movedOffscreen && (rec.origRect.right - rec.origRect.left) >= 16 &&
-        (rec.origRect.bottom - rec.origRect.top) >= 12 && isOnAnyMonitor(rec.origRect)) {
+    if (IsWindow(rec.hwnd) && isOnAnyMonitor(rec.origRect)) {
         SetWindowPos(rec.hwnd, nullptr, rec.origRect.left, rec.origRect.top, 0, 0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
-    }
-    if (rec.changedRgn) SetWindowRgn(rec.hwnd, nullptr, FALSE);
-    if (rec.changedEx) {
-        SetLayeredWindowAttributes(rec.hwnd, 0, 255, LWA_ALPHA);
-        SetWindowLongPtrW(rec.hwnd, GWL_EXSTYLE, rec.origEx);
+            SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+            SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
     }
 }
 
@@ -440,13 +358,6 @@ ComPtr<IUIAutomation> createUiaClient() {
         bounded->put_TransactionTimeout(300);
     }
     return instance;
-}
-
-ComPtr<IUIAutomation> gSharedUia;
-
-IUIAutomation* sharedUia() {
-    if (!gSharedUia) gSharedUia = createUiaClient();
-    return gSharedUia.Get();
 }
 
 ComPtr<IUIAutomationCacheRequest> createOverflowButtonCacheReq(IUIAutomation* uia) {
@@ -532,6 +443,7 @@ struct PopupDetectContext {
     POINT actionPoint{};
     POINT nativeClick{};
     bool executeMode = false;
+    bool sawPopup = false;
     std::vector<Dock::TrayWindowSnap> preWindows;
     std::vector<HWND> ignoredPopups;
 };
@@ -646,7 +558,7 @@ bool stemMatchesExpected(const Text& winStem, const Text& expectedStem) {
     return false;
 }
 
-int scoreTrayPopup(const PopupDetectContext& ctx, HWND w, bool fromShowEvent = false) {
+int scoreTrayPopup(const PopupDetectContext& ctx, HWND w) {
     if (!w || !IsWindow(w) || !IsWindowVisible(w) || isWindowCloakedByDwm(w)) return -1;
     if (std::find(ctx.ignoredPopups.begin(), ctx.ignoredPopups.end(), w) != ctx.ignoredPopups.end())
         return -1;
@@ -673,10 +585,11 @@ int scoreTrayPopup(const PopupDetectContext& ctx, HWND w, bool fromShowEvent = f
 
     const Text winStem = (!ctx.expectedStem.empty() && winPid) ? cachedProcessStemLower(winPid) : Text{};
     const bool stemMatch = !ctx.expectedStem.empty() && stemMatchesExpected(winStem, ctx.expectedStem);
+    if (!ctx.expectedStem.empty() && !ctx.ownerPid && !stemMatch) return -1;
 
     const auto snap = std::find_if(ctx.preWindows.begin(), ctx.preWindows.end(),
         [w](const Dock::TrayWindowSnap& s) { return s.hwnd == w; });
-    const bool newlyVisible = fromShowEvent || cloaked ||
+    const bool newlyVisible = cloaked ||
         (ctx.executeMode && w == ctx.lastPopupHwnd) ||
         (snap == ctx.preWindows.end() || !snap->visible);
     bool movedOnScreen = false;
@@ -730,11 +643,12 @@ bool looksLikeImmediatePopup(const PopupDetectContext& ctx, HWND w) {
     DWORD winPid = 0;
     if (isExcludedSystemWindow(w, ctx.dockHwnd, ctx.panelHwnd, cls, winPid)) return false;
     if (ctx.ownerPid && ctx.ownerPid != winPid) return false;
-    if (wcscmp(cls, L"#32768") == 0) return true;
-
     const auto snap = std::find_if(ctx.preWindows.begin(), ctx.preWindows.end(),
         [w](const Dock::TrayWindowSnap& s) { return s.hwnd == w; });
     if (snap != ctx.preWindows.end() && snap->visible) return false;
+    if (!ctx.expectedStem.empty() && !ctx.ownerPid &&
+        !stemMatchesExpected(cachedProcessStemLower(winPid), ctx.expectedStem)) return false;
+    if (wcscmp(cls, L"#32768") == 0) return true;
 
     const bool popupClass = isKnownPopupClass(cls);
     const Text winStem = (!ctx.expectedStem.empty() && winPid) ? cachedProcessStemLower(winPid) : Text{};
@@ -770,23 +684,6 @@ HWND findTriggeredTrayPopup(const PopupDetectContext& ctx) {
 }
 
 void scanAndCloakNewPopups(PopupDetectContext& ctx) {
-    EnumWindows([](HWND w, LPARAM lp) -> BOOL {
-        auto* c = reinterpret_cast<PopupDetectContext*>(lp);
-        if (!IsWindowVisible(w)) return TRUE;
-        wchar_t cls[32]{};
-        if (GetClassNameW(w, cls, ARRAYSIZE(cls)) > 0 && wcscmp(cls, L"SysShadow") == 0) {
-            hideSysShadowWindow(w);
-            return TRUE;
-        }
-        if (!isCloakedMenu(w) && looksLikeImmediatePopup(*c, w)) {
-            RECT rc{};
-            if (GetWindowRect(w, &rc) && (rc.right - rc.left) >= 32 && (rc.bottom - rc.top) >= 14) {
-                cloakMenuWindow(w, true);
-            }
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&ctx));
-
     if (!ctx.capturedMenuHwnd || !IsWindowVisible(ctx.capturedMenuHwnd) ||
         !isWin32MenuClass(ctx.capturedMenuHwnd)) {
         if (HWND found = findTriggeredTrayPopup(ctx)) {
@@ -800,32 +697,24 @@ void scanAndCloakNewPopups(PopupDetectContext& ctx) {
 }
 
 void fastScanAndCloakPopups(PopupDetectContext& ctx, bool fullEnum) {
-    HWND shadow = nullptr;
-    while ((shadow = FindWindowExW(nullptr, shadow, L"SysShadow", nullptr)) != nullptr) {
-        if (IsWindowVisible(shadow)) hideSysShadowWindow(shadow);
-    }
-    HWND menuWnd = nullptr;
-    while ((menuWnd = FindWindowExW(nullptr, menuWnd, L"#32768", nullptr)) != nullptr) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(menuWnd, &pid);
-        if (pid == GetCurrentProcessId()) continue;
-        cloakMenuWindow(menuWnd, true);
-        if (IsWindowVisible(menuWnd)) {
-            const int sc = scoreTrayPopup(ctx, menuWnd, true);
-            const int curSc = (ctx.capturedMenuHwnd && IsWindowVisible(ctx.capturedMenuHwnd))
-                ? scoreTrayPopup(ctx, ctx.capturedMenuHwnd) : -1;
-            if (sc >= 0 && sc > curSc) {
-                ctx.capturedMenuHwnd = menuWnd;
-            }
+    HWND window = nullptr;
+    int score = ctx.capturedMenuHwnd ? scoreTrayPopup(ctx, ctx.capturedMenuHwnd) : -1;
+    while ((window = FindWindowExW(nullptr, window, L"#32768", nullptr)) != nullptr) {
+        if (!looksLikeImmediatePopup(ctx, window)) continue;
+        const int candidate = scoreTrayPopup(ctx, window);
+        if (candidate > score) {
+            ctx.capturedMenuHwnd = window;
+            score = candidate;
         }
     }
+    if (ctx.capturedMenuHwnd && score >= 0) cloakMenuWindow(ctx.capturedMenuHwnd);
     if (fullEnum) scanAndCloakNewPopups(ctx);
 }
 
 void adoptGuardDetectedMenu(PopupDetectContext& ctx) {
     const HWND detected = gGuardDetectedMenu.exchange(nullptr, std::memory_order_acq_rel);
     if (!detected || !IsWindow(detected) || !IsWindowVisible(detected)) return;
-    const int sc = scoreTrayPopup(ctx, detected, true);
+    const int sc = scoreTrayPopup(ctx, detected);
     if (sc < 0) return;
     const int curSc = (ctx.capturedMenuHwnd && IsWindowVisible(ctx.capturedMenuHwnd))
         ? scoreTrayPopup(ctx, ctx.capturedMenuHwnd) : -1;
@@ -840,8 +729,7 @@ void adoptGuardDetectedMenu(PopupDetectContext& ctx) {
 void CALLBACK guardOverflowProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
     if (!hwnd || idObject != OBJID_WINDOW || !gGuardOverflowActive.load(std::memory_order_acquire)) return;
     if (!isOverflowWindow(hwnd)) return;
-    moveOverflowOffscreen(hwnd, true);
-    gGuardLastOverflow.store(hwnd, std::memory_order_release);
+    moveOverflowOffscreen(hwnd);
     signalOverflowReadyEvent();
     if (gGuardHideTaskbar.load(std::memory_order_relaxed)) {
         if (const HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr); tb && IsWindowVisible(tb))
@@ -860,10 +748,6 @@ void CALLBACK guardPopupProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObjec
 
     wchar_t cls[96]{};
     if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) <= 0) return;
-    if (wcscmp(cls, L"SysShadow") == 0) {
-        hideSysShadowWindow(hwnd);
-        return;
-    }
 
     const HWND root = GetAncestor(hwnd, GA_ROOT);
     const HWND target = (wcscmp(cls, L"#32768") == 0) ? hwnd : (root ? root : hwnd);
@@ -874,7 +758,7 @@ void CALLBACK guardPopupProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObjec
         return;
 
     const bool win32Menu = (wcscmp(cls, L"#32768") == 0);
-    if (!win32Menu) {
+    {
         bool wasPreVisible = false;
         bool ignored = false;
         DWORD expectedOwner = 0;
@@ -889,8 +773,9 @@ void CALLBACK guardPopupProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObjec
         if (ignored || wasPreVisible) return;
         if (expectedOwner && expectedOwner != winPid) return;
 
-        const bool popupClass = isKnownPopupClass(cls);
+        const bool popupClass = win32Menu || isKnownPopupClass(cls);
         const bool stemMatch = !expectedStem.empty() && stemMatchesExpected(cachedProcessStemLower(winPid), expectedStem);
+        if (!expectedStem.empty() && !expectedOwner && !stemMatch) return;
         if (!popupClass && !stemMatch && !expectedOwner) return;
 
         // Never cloak full-size application windows!
@@ -1028,61 +913,32 @@ bool tryInvoke(IUIAutomationElement* element) {
 
 enum class InvokeOutcome { Failed, Succeeded, TimedOut };
 
-InvokeOutcome tryInvokeBounded(IUIAutomationElement* element, DWORD timeoutMs = 220) {
-    if (!element) return InvokeOutcome::Failed;
-
-    UIA_HWND native = nullptr;
-    if (SUCCEEDED(element->get_CurrentNativeWindowHandle(&native)) && native) {
-        HWND child = reinterpret_cast<HWND>(native);
-        if (IsWindow(child)) {
-            wchar_t cls[32]{};
-            if (GetClassNameW(child, cls, ARRAYSIZE(cls)) > 0 && _wcsicmp(cls, L"Button") == 0) {
-                PostMessageW(child, BM_CLICK, 0, 0);
-                return InvokeOutcome::Succeeded;
-            }
-        }
+InvokeOutcome tryInvokeBounded(IUIAutomationElement* element, DWORD timeoutMs) {
+    static auto* busy = new std::atomic<bool>(false);
+    if (!element || busy->exchange(true)) return InvokeOutcome::Failed;
+    auto slot = std::shared_ptr<std::atomic<bool>>(busy, [](std::atomic<bool>* value) { value->store(false); });
+    // A command waiting in the shared pool must not start after its popup has been dismissed.
+    enum class Invocation { Pending, Running, Cancelled };
+    auto state = std::make_shared<std::atomic<Invocation>>(Invocation::Pending);
+    auto work = launchAsync([target = ComPtr<IUIAutomationElement>(element), slot = std::move(slot), state]() mutable {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        auto pending = Invocation::Pending;
+        const bool invoked = SUCCEEDED(com) && state->compare_exchange_strong(pending, Invocation::Running) &&
+            tryInvoke(target.Get());
+        target.Reset();
+        if (SUCCEEDED(com)) CoUninitialize();
+        return invoked;
+    });
+    if (work.wait_for(std::chrono::milliseconds(timeoutMs)) != std::future_status::ready) {
+        auto pending = Invocation::Pending;
+        return state->compare_exchange_strong(pending, Invocation::Cancelled)
+            ? InvokeOutcome::Failed : InvokeOutcome::TimedOut;
     }
-
-    bool supported = false;
-    for (const PATTERNID pid : {UIA_InvokePatternId, UIA_TogglePatternId, UIA_SelectionItemPatternId, UIA_LegacyIAccessiblePatternId}) {
-        ComPtr<IUnknown> pat;
-        if (SUCCEEDED(element->GetCurrentPattern(pid, &pat)) && pat) {
-            supported = true;
-            break;
-        }
+    try {
+        return work.get() ? InvokeOutcome::Succeeded : InvokeOutcome::Failed;
+    } catch (const std::future_error&) {
+        return InvokeOutcome::Failed;
     }
-    if (!supported) return InvokeOutcome::Failed;
-
-    IStream* stream = nullptr;
-    if (FAILED(CoMarshalInterThreadInterfaceInStream(__uuidof(IUIAutomationElement), element, &stream)) || !stream)
-        return tryInvoke(element) ? InvokeOutcome::Succeeded : InvokeOutcome::Failed;
-
-    struct Shared {
-        HANDLE doneEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        std::atomic<bool> ok{false};
-        ~Shared() { if (doneEv) CloseHandle(doneEv); }
-    };
-    auto shared = std::make_shared<Shared>();
-
-    std::thread([stream, shared] {
-        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        ComPtr<IUIAutomationElement> target;
-        if (SUCCEEDED(CoGetInterfaceAndReleaseStream(stream, IID_PPV_ARGS(&target))) && target) {
-            shared->ok.store(tryInvoke(target.Get()), std::memory_order_release);
-        }
-        if (shared->doneEv) SetEvent(shared->doneEv);
-        if (SUCCEEDED(hr)) CoUninitialize();
-    }).detach();
-
-    if (shared->doneEv && WaitForSingleObject(shared->doneEv, timeoutMs) == WAIT_OBJECT_0) {
-        return shared->ok.load(std::memory_order_acquire) ? InvokeOutcome::Succeeded : InvokeOutcome::Failed;
-    }
-    // Still running past timeoutMs (e.g. app opened a modal dialog from Invoke): treat as invoked.
-    return InvokeOutcome::TimedOut;
-}
-
-bool tryInvokeAsync(IUIAutomationElement* element) {
-    return tryInvokeBounded(element, 180) != InvokeOutcome::Failed;
 }
 
 bool findAndInvokeInRoot(IUIAutomation* automation, IUIAutomationCacheRequest* cacheReq,
@@ -1106,9 +962,6 @@ bool findAndInvokeInRoot(IUIAutomation* automation, IUIAutomationCacheRequest* c
     int count = 0;
     buttons->get_Length(&count);
 
-    ComPtr<IUIAutomationElement> leftmostNormal;
-    LONG leftmostX = 0x7FFFFFFF;
-
     for (int i = 0; i < count; ++i) {
         ComPtr<IUIAutomationElement> el;
         if (FAILED(buttons->GetElement(i, &el)) || !el) continue;
@@ -1127,16 +980,11 @@ bool findAndInvokeInRoot(IUIAutomation* automation, IUIAutomationCacheRequest* c
         const wchar_t* cls = clsBstr ? clsBstr : L"";
 
         const bool explicitMatch = isChevronText(name) || isChevronText(autoId) || isChevronText(cls);
-        const bool normalTrayBtn = wcscmp(autoId, L"SystemTrayIcon") == 0 &&
-            (wcscmp(cls, L"SystemTray.NormalButton") == 0 || wcscmp(cls, L"SystemTray.ChevronButton") == 0);
 
         bool invoked = false;
         if (explicitMatch && (visible || !requireVisibleBounds)) {
             invoked = tryInvoke(el.Get());
             if (invoked && outChevron) *outChevron = el;
-        } else if (requireVisibleBounds && visible && normalTrayBtn && rc.left < leftmostX) {
-            leftmostX = rc.left;
-            leftmostNormal = el;
         }
 
         if (nameBstr) SysFreeString(nameBstr);
@@ -1145,10 +993,6 @@ bool findAndInvokeInRoot(IUIAutomation* automation, IUIAutomationCacheRequest* c
         if (invoked) return true;
     }
 
-    if (requireVisibleBounds && leftmostNormal && tryInvoke(leftmostNormal.Get())) {
-        if (outChevron) *outChevron = leftmostNormal;
-        return true;
-    }
     return false;
 }
 
@@ -1188,29 +1032,6 @@ bool invokeTrayOverflowWithUia(IUIAutomation* automation, HWND taskbar, bool req
     return false;
 }
 
-bool invokeTrayOverflow(HWND taskbar, bool requireVisibleBounds) {
-    static HWND cachedTaskbar = nullptr;
-    static ComPtr<IUIAutomationElement> cachedChevron;
-    if (cachedTaskbar == taskbar && cachedChevron) {
-        RECT rc{};
-        const bool hasRect = SUCCEEDED(cachedChevron->get_CurrentBoundingRectangle(&rc)) &&
-            rc.right > rc.left && rc.bottom > rc.top;
-        if ((hasRect || !requireVisibleBounds) && tryInvoke(cachedChevron.Get())) {
-            return true;
-        }
-        cachedChevron.Reset();
-    }
-    ComPtr<IUIAutomationElement> found;
-    if (invokeTrayOverflowWithUia(sharedUia(), taskbar, requireVisibleBounds, &found)) {
-        if (found) {
-            cachedTaskbar = taskbar;
-            cachedChevron = std::move(found);
-        }
-        return true;
-    }
-    return false;
-}
-
 bool invokeViaWinBWithUia(IUIAutomation* automation, HWND taskbar) {
     DWORD taskbarPid = 0;
     GetWindowThreadProcessId(taskbar, &taskbarPid);
@@ -1225,31 +1046,21 @@ bool invokeViaWinBWithUia(IUIAutomation* automation, HWND taskbar) {
 
     Sleep(70);
 
-    if (automation) {
-        ComPtr<IUIAutomationElement> focused;
-        if (SUCCEEDED(automation->GetFocusedElement(&focused)) && focused) {
-            int focusedPid = 0;
-            focused->get_CurrentProcessId(&focusedPid);
-            if (static_cast<DWORD>(focusedPid) == taskbarPid && tryInvoke(focused.Get()))
-                return true;
-        }
-    }
-
-    const HWND fg = GetForegroundWindow();
-    DWORD fgPid = 0;
-    if (fg) GetWindowThreadProcessId(fg, &fgPid);
-    if (fgPid == taskbarPid) {
-        INPUT enter[2]{};
-        for (auto& k : enter) k.type = INPUT_KEYBOARD;
-        enter[0].ki.wVk = enter[1].ki.wVk = VK_RETURN;
-        enter[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        return SendInput(ARRAYSIZE(enter), enter, sizeof(INPUT)) == ARRAYSIZE(enter);
-    }
-    return false;
-}
-
-bool invokeViaWinB(HWND taskbar) {
-    return invokeViaWinBWithUia(sharedUia(), taskbar);
+    if (!automation) return false;
+    ComPtr<IUIAutomationElement> focused;
+    if (FAILED(automation->GetFocusedElement(&focused)) || !focused) return false;
+    int focusedPid = 0;
+    if (FAILED(focused->get_CurrentProcessId(&focusedPid)) || static_cast<DWORD>(focusedPid) != taskbarPid)
+        return false;
+    BSTR name{}, id{}, cls{};
+    focused->get_CurrentName(&name);
+    focused->get_CurrentAutomationId(&id);
+    focused->get_CurrentClassName(&cls);
+    const bool chevron = isChevronText(name) || isChevronText(id) || isChevronText(cls);
+    SysFreeString(name);
+    SysFreeString(id);
+    SysFreeString(cls);
+    return chevron && tryInvoke(focused.Get());
 }
 
 std::shared_ptr<Gdiplus::Bitmap> bitmapFromHIcon(HICON hIcon) {
@@ -1339,7 +1150,6 @@ Text fileStemLower(const Text& path) {
 struct NotifyIconEntry {
     Text subKey;
     Text tip;
-    Text tipLower;
     Text exePath;
     Text exeStemLower;
     bool exeExists = false;
@@ -1348,8 +1158,8 @@ struct NotifyIconEntry {
 
 struct NotifyPngBlob {
     std::vector<BYTE> png;
-    int w = 0;
-    int h = 0;
+    unsigned w = 0;
+    unsigned h = 0;
 };
 
 NotifyPngBlob readNotifyIconPng(const Text& subKey) {
@@ -1358,7 +1168,7 @@ NotifyPngBlob readNotifyIconPng(const Text& subKey) {
     const Text fullKey = L"Control Panel\\NotifyIconSettings\\" + subKey;
     DWORD bytes = 0;
     if (RegGetValueW(HKEY_CURRENT_USER, fullKey.c_str(), L"IconSnapshot", RRF_RT_REG_BINARY,
-            nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes <= 24)
+            nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes <= 24 || bytes > 4 * 1024 * 1024)
         return out;
     out.png.resize(bytes);
     if (RegGetValueW(HKEY_CURRENT_USER, fullKey.c_str(), L"IconSnapshot", RRF_RT_REG_BINARY,
@@ -1366,10 +1176,16 @@ NotifyPngBlob readNotifyIconPng(const Text& subKey) {
         out.png.clear();
         return out;
     }
+    out.png.resize(bytes);
     static const BYTE kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     if (out.png.size() >= 24 && memcmp(out.png.data(), kPngSig, 8) == 0) {
-        out.w = (out.png[16] << 24) | (out.png[17] << 16) | (out.png[18] << 8) | out.png[19];
-        out.h = (out.png[20] << 24) | (out.png[21] << 16) | (out.png[22] << 8) | out.png[23];
+        const auto dimension = [&](size_t i) {
+            return (static_cast<unsigned>(out.png[i]) << 24) | (static_cast<unsigned>(out.png[i + 1]) << 16) |
+                (static_cast<unsigned>(out.png[i + 2]) << 8) | out.png[i + 3];
+        };
+        out.w = dimension(16);
+        out.h = dimension(20);
+        if (out.w > 1024 || out.h > 1024) return {};
     }
     return out;
 }
@@ -1395,7 +1211,6 @@ std::vector<NotifyIconEntry> loadNotifyIconRegistry() {
         DWORD tipBytes = sizeof(regTip);
         if (RegGetValueW(sub, nullptr, L"InitialTooltip", RRF_RT_REG_SZ, nullptr, regTip, &tipBytes) == ERROR_SUCCESS && regTip[0]) {
             e.tip = regTip;
-            e.tipLower = toLowerText(regTip);
         }
         wchar_t regExe[2048]{};
         DWORD exeBytes = sizeof(regExe);
@@ -1423,81 +1238,20 @@ std::vector<NotifyIconEntry> loadNotifyIconRegistry() {
     return entries;
 }
 
-std::shared_ptr<Gdiplus::Bitmap> decodePngNormalized(const std::vector<BYTE>& png, bool stripOpaqueDarkBox = false) {
-    if (png.size() < 24) return nullptr;
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, png.size());
-    if (!mem) return nullptr;
-    if (void* ptr = GlobalLock(mem)) {
-        memcpy(ptr, png.data(), png.size());
-        GlobalUnlock(mem);
-    }
+std::shared_ptr<Gdiplus::Bitmap> decodePngNormalized(const NotifyPngBlob& blob) {
+    if (!blob.w || !blob.h) return nullptr;
     ComPtr<IStream> stream;
-    if (FAILED(CreateStreamOnHGlobal(mem, TRUE, &stream)) || !stream) {
-        GlobalFree(mem);
-        return nullptr;
-    }
+    stream.Attach(SHCreateMemStream(blob.png.data(), static_cast<UINT>(blob.png.size())));
+    if (!stream) return nullptr;
     std::unique_ptr<Gdiplus::Bitmap> decoded(Gdiplus::Bitmap::FromStream(stream.Get()));
     if (!decoded || decoded->GetLastStatus() != Gdiplus::Ok) return nullptr;
-
-    if (stripOpaqueDarkBox) {
-        const int w = static_cast<int>(decoded->GetWidth());
-        const int h = static_cast<int>(decoded->GetHeight());
-        if (w >= 16 && h >= 16) {
-            auto copy = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppPARGB);
-            Gdiplus::Graphics g(copy.get());
-            g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-            g.DrawImage(decoded.get(), 0, 0, w, h);
-            Gdiplus::Rect rect(0, 0, w, h);
-            Gdiplus::BitmapData data{};
-            if (copy->LockBits(&rect, Gdiplus::ImageLockModeRead | Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &data) == Gdiplus::Ok) {
-                auto pxAt = [&](int x, int y) -> DWORD& {
-                    return reinterpret_cast<DWORD*>(static_cast<BYTE*>(data.Scan0) + static_cast<ptrdiff_t>(y) * data.Stride)[x];
-                };
-                const DWORD c0 = pxAt(0, 0), c1 = pxAt(w - 1, 0), c2 = pxAt(0, h - 1), c3 = pxAt(w - 1, h - 1);
-                auto dist = [](DWORD a, DWORD b) {
-                    const int dr = std::abs(static_cast<int>((a >> 16) & 0xFF) - static_cast<int>((b >> 16) & 0xFF));
-                    const int dg = std::abs(static_cast<int>((a >> 8) & 0xFF) - static_cast<int>((b >> 8) & 0xFF));
-                    const int db = std::abs(static_cast<int>(a & 0xFF) - static_cast<int>(b & 0xFF));
-                    return std::max({dr, dg, db});
-                };
-                const bool allOpaque = ((c0 >> 24) >= 245 && (c1 >> 24) >= 245 && (c2 >> 24) >= 245 && (c3 >> 24) >= 245);
-                const bool uniform = dist(c0, c1) <= 12 && dist(c0, c2) <= 12 && dist(c0, c3) <= 12;
-                const int maxCh = std::max({static_cast<int>((c0 >> 16) & 0xFF), static_cast<int>((c0 >> 8) & 0xFF), static_cast<int>(c0 & 0xFF)});
-                if (allOpaque && uniform && maxCh <= 64) {
-                    std::vector<uint8_t> vis(static_cast<size_t>(w) * h, 0);
-                    std::queue<int> q;
-                    auto push = [&](int x, int y) {
-                        const size_t i = static_cast<size_t>(y) * w + x;
-                        if (!vis[i] && dist(pxAt(x, y), c0) <= 16) {
-                            vis[i] = 1;
-                            q.push(static_cast<int>(i));
-                        }
-                    };
-                    for (int x = 0; x < w; ++x) { push(x, 0); push(x, h - 1); }
-                    for (int y = 1; y < h - 1; ++y) { push(0, y); push(w - 1, y); }
-                    while (!q.empty()) {
-                        const int cur = q.front();
-                        q.pop();
-                        const int cx = cur % w, cy = cur / w;
-                        pxAt(cx, cy) = 0;
-                        if (cx > 0) push(cx - 1, cy);
-                        if (cx + 1 < w) push(cx + 1, cy);
-                        if (cy > 0) push(cx, cy - 1);
-                        if (cy + 1 < h) push(cx, cy + 1);
-                    }
-                }
-                copy->UnlockBits(&data);
-                return normalizeAppIcon(*copy);
-            }
-        }
-    }
     return normalizeAppIcon(*decoded);
 }
 
 std::mutex gTrayCacheMutex;
 std::mutex gAppsFolderBuildMutex;
 std::vector<NotifyIconEntry> gNotifyRegistryCache;
-bool gNotifyRegistryLoaded = false;
+ULONGLONG gNotifyRegistryAt = 0;
 std::unordered_map<Text, Text> gAppsFolderPfnCache;
 bool gAppsFolderPfnLoaded = false;
 std::unordered_map<Text, std::shared_ptr<Gdiplus::Bitmap>> gTrayIconBitmapCache;
@@ -1505,12 +1259,13 @@ std::unordered_map<Text, std::shared_ptr<Gdiplus::Bitmap>> gTrayIconBitmapCache;
 std::vector<NotifyIconEntry> cachedNotifyIconRegistry(bool forceReload = false) {
     {
         std::lock_guard lock(gTrayCacheMutex);
-        if (!forceReload && gNotifyRegistryLoaded) return gNotifyRegistryCache;
+        if (!forceReload && gNotifyRegistryAt && GetTickCount64() - gNotifyRegistryAt < 15000)
+            return gNotifyRegistryCache;
     }
     auto loaded = loadNotifyIconRegistry();
     std::lock_guard lock(gTrayCacheMutex);
     gNotifyRegistryCache = loaded;
-    gNotifyRegistryLoaded = true;
+    gNotifyRegistryAt = GetTickCount64();
     return loaded;
 }
 
@@ -1583,170 +1338,121 @@ std::shared_ptr<Gdiplus::Bitmap> highResWindowsAppsIcon(const Text& exePath) {
     return nullptr;
 }
 
-Text firstWordLower(const Text& s) {
-    Text out;
-    for (wchar_t ch : s) {
-        if (std::iswalnum(ch)) out.push_back(static_cast<wchar_t>(std::towlower(ch)));
-        else if (!out.empty()) break;
+Text trayNameKey(const Text& name) {
+    Text key;
+    bool separator = false;
+    for (wchar_t ch : name) {
+        if (ch == 0x200b || ch == 0x200e || ch == 0x200f || ch == 0xfeff) continue;
+        if (std::iswspace(ch) || ch == 0x00a0) {
+            separator = !key.empty();
+        } else {
+            if (separator) key.push_back(L' ');
+            key.push_back(static_cast<wchar_t>(std::towlower(ch)));
+            separator = false;
+        }
     }
-    return out;
+    return key;
 }
 
-bool isDynamicStatusTrayIcon(const Text& nameLower, const Text& exeStemLower) {
-    return nameLower.find(L"güvenli") != Text::npos ||
-        nameLower.find(L"security") != Text::npos ||
-        nameLower.find(L"intel") != Text::npos ||
-        nameLower.find(L"donanımı güvenle") != Text::npos ||
-        nameLower.find(L"safely remove") != Text::npos ||
-        exeStemLower == L"securityhealthsystray" ||
-        exeStemLower == L"iastoricon" ||
-        exeStemLower == L"explorer";
+bool isDynamicStatusTrayIcon(const Text& name, const NotifyIconEntry* entry) {
+    const Text key = trayNameKey(name);
+    return key.find(L"security") != Text::npos || key.find(L"güvenli") != Text::npos ||
+        key.find(L"intel") != Text::npos || key.find(L"safely remove") != Text::npos ||
+        (entry && (entry->exeStemLower == L"explorer" || entry->exeStemLower == L"securityhealthsystray"));
+}
+
+bool tooltipStartsWithApp(const Text& tip, const Text& app) {
+    if (app.size() < 4 || !tip.starts_with(app) || tip.size() <= app.size()) return false;
+    return std::wstring_view(L" -—–:([{").find(tip[app.size()]) != std::wstring_view::npos;
 }
 
 const NotifyIconEntry* matchNotifyRegistry(const std::vector<NotifyIconEntry>& entries, const Text& tip) {
-    const Text tipLow = toLowerText(tip.c_str());
-    const Text firstTok = firstWordLower(tip);
+    const Text key = trayNameKey(tip);
+    if (key.empty()) return nullptr;
     const NotifyIconEntry* best = nullptr;
     int bestRank = 0;
-
-    for (const auto& e : entries) {
-        int score = 0;
-        if (!e.tipLower.empty()) {
-            if (tipLow == e.tipLower) score = 500;
-            else if (tipLow.rfind(e.tipLower, 0) == 0 || e.tipLower.rfind(tipLow, 0) == 0) score = 380;
-            else if (firstTok.size() >= 4 && e.tipLower.rfind(firstTok, 0) == 0) score = 260;
-        }
-        if (score == 0 && !e.exeStemLower.empty()) {
-            // Strip common suffixes like ".root" (WhatsApp.Root -> whatsapp).
-            Text stemBase = e.exeStemLower;
-            if (const size_t dot = stemBase.find(L'.'); dot != Text::npos) stemBase.resize(dot);
-            if (stemBase.size() >= 4 &&
-                (tipLow == stemBase || tipLow.find(stemBase) != Text::npos ||
-                 (firstTok.size() >= 4 && stemBase.find(firstTok) != Text::npos))) {
-                score = 220;
-            } else if (tipLow.find(L"g hub") != Text::npos && e.exeStemLower.find(L"lghub") != Text::npos) {
-                score = 320;
-            } else if ((tipLow.find(L"chatgpt") != Text::npos || tipLow.find(L"codex") != Text::npos) &&
-                       (e.exeStemLower == L"chatgpt" || toLowerText(e.exePath.c_str()).find(L"openai.codex") != Text::npos)) {
-                score = 320;
-            } else if ((tipLow.find(L"windows güvenliği") != Text::npos || tipLow.find(L"windows security") != Text::npos) &&
-                       e.exeStemLower == L"securityhealthsystray") {
-                score = 320;
-            } else if (tipLow.find(L"monster") != Text::npos && e.exeStemLower == L"gcuservice") {
-                score = 320;
-            }
-        }
-        if (score == 0) continue;
-
-        int rank = score * 1000;
-        if (e.exeExists) rank += 400;
-        rank += std::min<int>(static_cast<int>(e.pngBytes / 32), 512);
+    bool ambiguous = false;
+    for (const auto& entry : entries) {
+        if (!entry.exeExists) continue;
+        const auto& stem = entry.exeStemLower;
+        const Text regTip = trayNameKey(entry.tip);
+        int rank = 0;
+        if (key == regTip) rank = 4;
+        else if (key == stem) rank = 3;
+        else if (tooltipStartsWithApp(key, regTip) || tooltipStartsWithApp(regTip, key) ||
+                 tooltipStartsWithApp(key, stem)) rank = 2;
+        else if ((stem == L"dsatray" && key.find(L"driver & support assistant") != Text::npos) ||
+                 (stem == L"lghub_system_tray" && key == L"lghub") ||
+                 (stem == L"securityhealthsystray" && (key == L"windows güvenliği" || key == L"windows security")))
+            rank = 3;
+        if (!rank) continue;
         if (rank > bestRank) {
+            best = &entry;
             bestRank = rank;
-            best = &e;
+            ambiguous = false;
+        } else if (rank == bestRank && best) {
+            if (CompareStringOrdinal(entry.exePath.c_str(), -1, best->exePath.c_str(), -1, TRUE) != CSTR_EQUAL)
+                ambiguous = true;
+            else if (!best->pngBytes && entry.pngBytes) best = &entry;
         }
     }
-    return best;
+    return ambiguous ? nullptr : best;
 }
 
-std::shared_ptr<Gdiplus::Bitmap> resolveCrispTrayIcon(const Text& name, HICON vetraIcon,
-                                                      const std::vector<NotifyIconEntry>& regEntries,
-                                                      const std::shared_ptr<Gdiplus::Bitmap>& printCaptured) {
-    if (name == L"Vetra" && vetraIcon) {
-        if (auto bmp = bitmapFromHIcon(vetraIcon)) return bmp;
+Text trayAppIdentity(const NotifyIconEntry* entry) {
+    if (!entry || entry->exeStemLower == L"explorer" || entry->exeStemLower == L"rundll32" ||
+        entry->exeStemLower == L"svchost" || entry->exeStemLower == L"dllhost") return {};
+    return toLowerText(entry->exePath.c_str());
+}
+
+bool sameTrayApp(const TrayItem& a, const TrayItem& b) {
+    return (!a.identity.empty() && a.identity == b.identity) ||
+        (trayNameKey(a.name) == trayNameKey(b.name) &&
+            (a.identity.empty() || b.identity.empty() || a.identity == b.identity));
+}
+
+void appendUniqueTrayItem(std::vector<TrayItem>& items, TrayItem item) {
+    const auto old = std::find_if(items.begin(), items.end(),
+        [&](const TrayItem& existing) { return sameTrayApp(existing, item); });
+    if (old == items.end()) items.push_back(std::move(item));
+    else if (!old->icon && item.icon) old->icon = std::move(item.icon);
+}
+
+std::shared_ptr<Gdiplus::Bitmap> resolveTrayIcon(const Text& name, HICON vetraIcon,
+                                               const NotifyIconEntry* entry,
+                                               const std::shared_ptr<Gdiplus::Bitmap>& captured = {}) {
+    if (trayNameKey(name) == L"vetra" && vetraIcon) return bitmapFromHIcon(vetraIcon);
+    if (!entry) return captured;
+
+    const bool dynamic = isDynamicStatusTrayIcon(name, entry);
+    if (dynamic && captured) return captured;
+    const Text cacheKey = entry->subKey + L"|" + entry->exePath;
+    if (!dynamic) {
+        std::lock_guard lock(gTrayCacheMutex);
+        if (const auto it = gTrayIconBitmapCache.find(cacheKey); it != gTrayIconBitmapCache.end())
+            return it->second;
     }
 
-    const Text nameLow = toLowerText(name.c_str());
-    const NotifyIconEntry* reg = matchNotifyRegistry(regEntries, name);
-    const Text exeStem = reg ? reg->exeStemLower : Text{};
-    const bool statusIcon = isDynamicStatusTrayIcon(nameLow, exeStem);
-
-    std::optional<NotifyPngBlob> lazyPng;
-    const auto getPng = [&]() -> const NotifyPngBlob& {
-        if (!lazyPng) {
-            lazyPng = (reg && reg->pngBytes > 24) ? readNotifyIconPng(reg->subKey) : NotifyPngBlob{};
-        }
-        return *lazyPng;
+    const auto snapshot = [&] {
+        return entry->pngBytes ? decodePngNormalized(readNotifyIconPng(entry->subKey)) : nullptr;
     };
-
-    // 1. Dynamic Windows status icons (SecurityHealth, Intel RST, Safely Remove):
-    // prefer LIVE PrintWindow capture first so the current green check / warning badge stays accurate.
-    if (statusIcon) {
-        if (printCaptured) return printCaptured;
-        if (const auto& snap = getPng(); !snap.png.empty()) {
-            if (auto bmp = decodePngNormalized(snap.png)) return bmp;
-        }
+    if (dynamic) {
+        if (auto bmp = snapshot()) return bmp;
     }
 
-    // 2. High-res true-alpha IconSnapshot (>=48px: e.g. Antigravity 512px, NVIDIA 128px, Veloce 64px).
-    if (reg && reg->pngBytes > 24) {
-        const auto& snap = getPng();
-        if (!snap.png.empty() && snap.w >= 48) {
-            if (auto bmp = decodePngNormalized(snap.png, true)) return bmp;
-        }
+    // The installed app can have newer branding than Explorer's persisted snapshot.
+    auto bitmap = highResWindowsAppsIcon(entry->exePath);
+    if (!bitmap && ExtractIconExW(entry->exePath.c_str(), -1, nullptr, nullptr, 0) > 0) {
+        bitmap = highResIconForPath(entry->exePath.c_str());
     }
-
-    // 3. High-res 128x128 native executable or MSIX/Store app icon (never accept generic .exe placeholders).
-    if (reg && reg->exeExists) {
-        if (auto uwpBmp = highResWindowsAppsIcon(reg->exePath)) return uwpBmp;
-
-        Text iconPath = reg->exePath;
-        if (reg->exeStemLower == L"lghub_system_tray") {
-            constexpr const wchar_t* ghubUi = L"C:\\Program Files\\LGHUB\\lghub.exe";
-            if (GetFileAttributesW(ghubUi) != INVALID_FILE_ATTRIBUTES) iconPath = ghubUi;
-        }
-        if (ExtractIconExW(iconPath.c_str(), -1, nullptr, nullptr, 0) > 0) {
-            if (auto exeBmp = highResIconForPath(iconPath.c_str()))
-                return std::shared_ptr<Gdiplus::Bitmap>(std::move(exeBmp));
-        }
+    if (!bitmap && !dynamic) bitmap = snapshot();
+    if (!bitmap) return captured;
+    if (!dynamic) {
+        std::lock_guard lock(gTrayCacheMutex);
+        if (gTrayIconBitmapCache.size() >= 160) gTrayIconBitmapCache.clear();
+        gTrayIconBitmapCache.emplace(cacheKey, bitmap);
     }
-
-    // 4. Medium-res true-alpha IconSnapshot (>=24px: e.g. Monster 24px, PowerToys 32px, FocusSwitch 32px, Steam 32px).
-    if (reg && reg->pngBytes > 24) {
-        const auto& snap = getPng();
-        if (!snap.png.empty() && snap.w >= 24) {
-            if (auto bmp = decodePngNormalized(snap.png, true)) return bmp;
-        }
-    }
-
-    // 5. Cleaned PrintWindow capture, then any remaining IconSnapshot.
-    if (printCaptured) return printCaptured;
-    if (reg && reg->pngBytes > 24) {
-        const auto& snap = getPng();
-        if (!snap.png.empty()) {
-            if (auto bmp = decodePngNormalized(snap.png, true)) return bmp;
-        }
-    }
-    return nullptr;
-}
-
-std::shared_ptr<Gdiplus::Bitmap> lookupNotifyIconSnapshot(const Text& tip) {
-    const auto entries = cachedNotifyIconRegistry(false);
-    return resolveCrispTrayIcon(tip, nullptr, entries, nullptr);
-}
-}
-
-std::shared_ptr<Gdiplus::Bitmap> resolveTrayIconBitmap(const Text& name, HICON vetraIcon) {
-    const auto entries = cachedNotifyIconRegistry(false);
-    return resolveCrispTrayIcon(name, vetraIcon, entries, nullptr);
-}
-
-namespace {
-
-std::shared_ptr<Gdiplus::Bitmap> lookupCachedTrayIcon(const Text& name) {
-    if (name.empty()) return nullptr;
-    const Text key = toLowerText(name.c_str());
-    std::lock_guard lock(gTrayCacheMutex);
-    const auto it = gTrayIconBitmapCache.find(key);
-    return it != gTrayIconBitmapCache.end() ? it->second : nullptr;
-}
-
-void storeCachedTrayIcon(const Text& name, const std::shared_ptr<Gdiplus::Bitmap>& bmp) {
-    if (!bmp || name.empty()) return;
-    const Text key = toLowerText(name.c_str());
-    std::lock_guard lock(gTrayCacheMutex);
-    if (gTrayIconBitmapCache.size() > 160) gTrayIconBitmapCache.clear();
-    gTrayIconBitmapCache[key] = bmp;
+    return bitmap;
 }
 
 struct OverflowButton {
@@ -1818,7 +1524,7 @@ bool isBuiltInTaskbarSystemButton(const Text& name, const Text& autoId, const Te
     return false;
 }
 
-std::vector<OverflowButton> collectOverflowButtonsWithUia(IUIAutomation* automation, HWND overflow, bool allowHiddenBounds = false) {
+std::vector<OverflowButton> collectOverflowButtonsWithUia(IUIAutomation* automation, HWND overflow) {
     std::vector<OverflowButton> items;
     if (!overflow || !automation) return items;
 
@@ -1856,41 +1562,28 @@ std::vector<OverflowButton> collectOverflowButtonsWithUia(IUIAutomation* automat
                 ComPtr<IUIAutomationElement> el;
                 if (FAILED(buttons->GetElement(i, &el)) || !el) continue;
                 RECT rc{};
-                const bool hasRect = SUCCEEDED(el->get_CachedBoundingRectangle(&rc)) && rc.right > rc.left && rc.bottom > rc.top;
-                if (!hasRect && !allowHiddenBounds) continue;
-                const int rw = rc.right - rc.left, rh = rc.bottom - rc.top;
-                if (hasRect && (rw < 12 || rh < 12 || rw > maxDim || rh > maxDim)) continue;
+                const bool hasRect = SUCCEEDED(el->get_CachedBoundingRectangle(&rc)) && !IsRectEmpty(&rc);
+                const int width = rc.right - rc.left, height = rc.bottom - rc.top;
+                if (hasRect && (width < 12 || height < 12 || width > maxDim || height > maxDim)) continue;
 
-                BSTR nameBstr{};
-                el->get_CachedName(&nameBstr);
-                Text name = nameBstr ? nameBstr : L"";
-                if (nameBstr) SysFreeString(nameBstr);
+                Text name = readCachedStringProp(el.Get(), UIA_NamePropertyId);
                 if (name.empty()) name = readCachedStringProp(el.Get(), UIA_LegacyIAccessibleNamePropertyId);
                 if (name.empty()) name = readCachedStringProp(el.Get(), UIA_HelpTextPropertyId);
 
                 const Text autoId = readCachedStringProp(el.Get(), UIA_AutomationIdPropertyId);
                 const Text cls = readCachedStringProp(el.Get(), UIA_ClassNamePropertyId);
+                const bool trayButton = containsCI(cls.c_str(), L"SystemTray") || containsCI(cls.c_str(), L"NotifyIcon") ||
+                    containsCI(autoId.c_str(), L"SystemTrayIcon") || containsCI(autoId.c_str(), L"NotifyIcon");
+                if (!hasRect && (!trayButton || name.empty())) continue;
+                if (isBuiltInTaskbarSystemButton(name, autoId, cls)) continue;
                 if (name.empty()) {
-                    if (!hasRect) continue;
-                    const bool looksTrayBtn = containsCI(cls.c_str(), L"SystemTray") ||
-                        containsCI(cls.c_str(), L"NotifyIcon") ||
-                        containsCI(autoId.c_str(), L"SystemTrayIcon") ||
-                        containsCI(autoId.c_str(), L"NotifyIcon") ||
-                        std::abs(rw - rh) <= 24;
-                    if (!looksTrayBtn) continue;
+                    if (!trayButton) continue;
                     name = L"Bildirim simgesi " + std::to_wstring(++unnamedCounter);
-                } else if (!hasRect) {
-                    const bool looksTrayBtn = containsCI(cls.c_str(), L"SystemTray") ||
-                        containsCI(cls.c_str(), L"NotifyIcon") ||
-                        containsCI(autoId.c_str(), L"SystemTrayIcon") ||
-                        containsCI(autoId.c_str(), L"NotifyIcon");
-                    if (!looksTrayBtn) continue;
                 }
 
                 std::vector<int> rid = readCachedRuntimeId(el.Get());
                 const bool duplicate = std::any_of(items.begin(), items.end(), [&](const OverflowButton& existing) {
                     if (!rid.empty() && !existing.runtimeId.empty()) return existing.runtimeId == rid;
-                    if (!hasRect) return existing.name == name;
                     return existing.name == name &&
                         std::abs(existing.rect.left - rc.left) <= 8 &&
                         std::abs(existing.rect.top - rc.top) <= 8;
@@ -1912,7 +1605,7 @@ std::vector<OverflowButton> collectOverflowButtonsWithUia(IUIAutomation* automat
     }
 
     std::stable_sort(items.begin(), items.end(), [](const OverflowButton& a, const OverflowButton& b) {
-        if (std::abs(a.rect.top - b.rect.top) > 12) return a.rect.top < b.rect.top;
+        if (a.rect.top != b.rect.top) return a.rect.top < b.rect.top;
         return a.rect.left < b.rect.left;
     });
     return items;
@@ -2023,10 +1716,6 @@ std::vector<OverflowButton> collectPromotedTaskbarButtonsWithUia(IUIAutomation* 
     return items;
 }
 
-std::vector<OverflowButton> collectOverflowButtons(HWND overflow) {
-    return collectOverflowButtonsWithUia(sharedUia(), overflow);
-}
-
 ComPtr<IUIAutomationScrollPattern> findOverflowVerticalScroller(IUIAutomation* automation, HWND overflow) {
     if (!automation || !overflow) return nullptr;
     VARIANT trueVal{};
@@ -2069,17 +1758,10 @@ int channelDist(DWORD a, DWORD b) {
     return std::max({dr, dg, db});
 }
 
-bool captureOverflowIcons(HWND overflow, const std::vector<OverflowButton>& buttons,
-                          std::vector<std::shared_ptr<Gdiplus::Bitmap>>& outIcons) {
-    outIcons.assign(buttons.size(), nullptr);
-    RECT ovRect{};
-    if (!GetWindowRect(overflow, &ovRect)) return false;
-    const int ovW = ovRect.right - ovRect.left;
-    const int ovH = ovRect.bottom - ovRect.top;
-    if (ovW <= 0 || ovH <= 0) return false;
-
+std::vector<DWORD> renderOverflowPixels(HWND overflow, int ovW, int ovH) {
+    std::vector<DWORD> image(static_cast<size_t>(ovW) * ovH);
     HDC memDC = CreateCompatibleDC(nullptr);
-    if (!memDC) return false;
+    if (!memDC) return {};
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = ovW;
@@ -2092,17 +1774,51 @@ bool captureOverflowIcons(HWND overflow, const std::vector<OverflowButton>& butt
     if (!dib || !pixels) {
         if (dib) DeleteObject(dib);
         DeleteDC(memDC);
-        return false;
+        return {};
     }
 
     HGDIOBJ oldBmp = SelectObject(memDC, dib);
     std::fill_n(pixels, static_cast<size_t>(ovW) * ovH, 0u);
     constexpr UINT renderFullContent = 0x00000002;
-    if (!PrintWindow(overflow, memDC, renderFullContent))
-        PrintWindow(overflow, memDC, 0);
+    const bool rendered = PrintWindow(overflow, memDC, renderFullContent) != FALSE;
     GdiFlush();
 
-    bool anyNonBlank = false;
+    if (rendered) std::copy_n(pixels, image.size(), image.data());
+    SelectObject(memDC, oldBmp);
+    DeleteObject(dib);
+    DeleteDC(memDC);
+    return rendered ? std::move(image) : std::vector<DWORD>{};
+}
+
+void captureOverflowIcons(HWND overflow, const std::vector<OverflowButton>& buttons,
+                          std::vector<std::shared_ptr<Gdiplus::Bitmap>>& outIcons) {
+    RECT ovRect{};
+    if (!GetWindowRect(overflow, &ovRect)) return;
+    const int ovW = ovRect.right - ovRect.left;
+    const int ovH = ovRect.bottom - ovRect.top;
+    if (ovW <= 0 || ovH <= 0 || ovW > 2048 || ovH > 2048) return;
+
+    // PrintWindow waits for Explorer. Allow only one render in flight and keep the tray worker responsive.
+    static auto* busy = new std::atomic<bool>(false);
+    if (busy->exchange(true)) return;
+    auto slot = std::shared_ptr<std::atomic<bool>>(busy, [](std::atomic<bool>* value) { value->store(false); });
+    const auto deadline = GetTickCount64() + 90;
+    auto work = launchAsync([overflow, ovW, ovH, expected = ovRect, deadline, slot = std::move(slot)] {
+        RECT before{}, after{};
+        if (GetTickCount64() >= deadline || !GetWindowRect(overflow, &before) || !EqualRect(&before, &expected)) return std::vector<DWORD>{};
+        auto pixels = renderOverflowPixels(overflow, ovW, ovH);
+        if (!GetWindowRect(overflow, &after) || !EqualRect(&after, &expected)) pixels.clear();
+        return pixels;
+    });
+    if (work.wait_for(std::chrono::milliseconds(90)) != std::future_status::ready) return;
+    std::vector<DWORD> pixels;
+    try {
+        pixels = work.get();
+    } catch (const std::future_error&) {
+        return;
+    }
+    if (pixels.empty()) return;
+    outIcons.assign(buttons.size(), nullptr);
     for (size_t idx = 0; idx < buttons.size(); ++idx) {
         const RECT& rc = buttons[idx].rect;
         const int rawBx = std::max<int>(0, rc.left - ovRect.left);
@@ -2208,7 +1924,6 @@ bool captureOverflowIcons(HWND overflow, const std::vector<OverflowButton>& butt
         }
         if (maxX < minX || maxY < minY) continue;
 
-        anyNonBlank = true;
         const int fgW = maxX - minX + 1;
         const int fgH = maxY - minY + 1;
         const int side = std::min(std::max(bw, bh), std::max({fgW + 2, fgH + 2, bw / 2}));
@@ -2245,23 +1960,27 @@ bool captureOverflowIcons(HWND overflow, const std::vector<OverflowButton>& butt
         }
     }
 
-    SelectObject(memDC, oldBmp);
-    DeleteObject(dib);
-    DeleteDC(memDC);
-    return anyNonBlank;
 }
 
 void appendClassicToolbarIcons(HWND toolbar, bool onTaskbar, const std::vector<NotifyIconEntry>& regEntries,
                                std::vector<TrayItem>& items) {
     if (!toolbar) return;
-    const int count = static_cast<int>(SendMessageW(toolbar, TB_BUTTONCOUNT, 0, 0));
-    if (count <= 0) return;
+    constexpr UINT sendFlags = SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT;
+    DWORD_PTR count = 0;
+    if (!SendMessageTimeoutW(toolbar, TB_BUTTONCOUNT, 0, 0, sendFlags, 100, &count) ||
+        !count || count > 512) return;
 
     DWORD pid = 0;
     GetWindowThreadProcessId(toolbar, &pid);
     if (!pid) return;
 
-    const HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, pid);
+    static HANDLE timedOutProcess = nullptr;
+    if (timedOutProcess) {
+        if (WaitForSingleObject(timedOutProcess, 0) == WAIT_TIMEOUT) return;
+        CloseHandle(timedOutProcess);
+        timedOutProcess = nullptr;
+    }
+    const HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | SYNCHRONIZE, FALSE, pid);
     if (!process) return;
 
     constexpr SIZE_T bufBytes = 4096;
@@ -2279,8 +1998,14 @@ void appendClassicToolbarIcons(HWND toolbar, bool onTaskbar, const std::vector<N
         HICON hIcon;
     };
 
-    for (int i = 0; i < count; ++i) {
-        if (!SendMessageW(toolbar, TB_GETBUTTON, i, reinterpret_cast<LPARAM>(remote))) continue;
+    for (DWORD_PTR i = 0; i < count; ++i) {
+        DWORD_PTR gotButton = 0;
+        if (!SendMessageTimeoutW(toolbar, TB_GETBUTTON, i, reinterpret_cast<LPARAM>(remote),
+            sendFlags, 100, &gotButton)) {
+            timedOutProcess = process;
+            break;
+        }
+        if (!gotButton) continue;
         TBBUTTON btn{};
         SIZE_T read = 0;
         if (!ReadProcessMemory(process, remote, &btn, sizeof(btn), &read) || read != sizeof(btn)) continue;
@@ -2288,7 +2013,7 @@ void appendClassicToolbarIcons(HWND toolbar, bool onTaskbar, const std::vector<N
 
         TrayData64 td{};
         if (!ReadProcessMemory(process, reinterpret_cast<const void*>(btn.dwData), &td, sizeof(td), &read) ||
-            read != sizeof(td) || !IsWindow(td.hwnd))
+            read != sizeof(td) || !IsWindow(td.hwnd) || td.uCallbackMessage < WM_USER)
             continue;
 
         const bool dup = std::any_of(items.begin(), items.end(), [&](const TrayItem& existing) {
@@ -2297,9 +2022,16 @@ void appendClassicToolbarIcons(HWND toolbar, bool onTaskbar, const std::vector<N
         if (dup) continue;
 
         wchar_t tipBuf[512]{};
-        const LRESULT textLen = SendMessageW(toolbar, TB_GETBUTTONTEXTW, btn.idCommand, reinterpret_cast<LPARAM>(remote));
+        DWORD_PTR textLen = 0;
+        if (!SendMessageTimeoutW(toolbar, TB_GETBUTTONTEXTW, btn.idCommand, 0, sendFlags, 100, &textLen)) break;
         if (textLen > 0 && textLen < ARRAYSIZE(tipBuf)) {
-            ReadProcessMemory(process, remote, tipBuf, static_cast<SIZE_T>(textLen) * sizeof(wchar_t), &read);
+            if (!SendMessageTimeoutW(toolbar, TB_GETBUTTONTEXTW, btn.idCommand,
+                reinterpret_cast<LPARAM>(remote), sendFlags, 100, &textLen)) {
+                timedOutProcess = process;
+                break;
+            }
+            if (textLen > 0 && textLen < ARRAYSIZE(tipBuf))
+                ReadProcessMemory(process, remote, tipBuf, static_cast<SIZE_T>(textLen) * sizeof(wchar_t), &read);
         }
 
         const Text name = tipBuf[0] ? Text(tipBuf) : Text(L"Uygulama");
@@ -2310,12 +2042,18 @@ void appendClassicToolbarIcons(HWND toolbar, bool onTaskbar, const std::vector<N
                 DestroyIcon(copy);
             }
         }
-        auto icon = resolveCrispTrayIcon(name, nullptr, regEntries, rawIcon);
-        items.push_back({name, std::move(icon), td.hwnd, td.uID, td.uCallbackMessage, onTaskbar});
+        const auto* entry = matchNotifyRegistry(regEntries, name);
+        if (!rawIcon) rawIcon = resolveTrayIcon(name, nullptr, entry);
+        TrayItem item{name, std::move(rawIcon), td.hwnd, td.uID, td.uCallbackMessage,
+                      onTaskbar, trayAppIdentity(entry)};
+        if (tipBuf[0]) appendUniqueTrayItem(items, std::move(item));
+        else items.push_back(std::move(item));
     }
 
-    VirtualFreeEx(process, remote, 0, MEM_RELEASE);
-    CloseHandle(process);
+    if (timedOutProcess != process) {
+        VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        CloseHandle(process);
+    }
 }
 
 bool tryCaptureClassicTray(std::vector<TrayItem>& out, bool forceReload = false) {
@@ -2340,28 +2078,25 @@ bool tryCaptureClassicTray(std::vector<TrayItem>& out, bool forceReload = false)
     return true;
 }
 
-ComPtr<IUIAutomationElement> matchOverflowButton(const std::vector<OverflowButton>& buttons,
-                                                 const Text& targetName, int fallbackIndex, RECT& outRect) {
-    for (const auto& b : buttons) {
-        if (b.name == targetName) {
-            outRect = b.rect;
-            return b.element;
+const OverflowButton* matchOverflowButton(const std::vector<OverflowButton>& buttons,
+                                         const TrayItem& item, const std::vector<NotifyIconEntry>& registry) {
+    const Text key = trayNameKey(item.name);
+    const OverflowButton* withoutBounds = nullptr;
+    for (const auto& button : buttons) {
+        if (trayNameKey(button.name) != key) continue;
+        const Text otherIdentity = trayAppIdentity(matchNotifyRegistry(registry, button.name));
+        if (!item.identity.empty() && otherIdentity != item.identity) continue;
+        if (!IsRectEmpty(&button.rect)) return &button;
+        withoutBounds = &button;
+    }
+    if (!item.identity.empty()) {
+        for (const auto& button : buttons) {
+            if (trayAppIdentity(matchNotifyRegistry(registry, button.name)) != item.identity) continue;
+            if (!IsRectEmpty(&button.rect)) return &button;
+            if (!withoutBounds) withoutBounds = &button;
         }
     }
-    const Text targetFirst = firstWordLower(targetName);
-    if (targetFirst.size() >= 4) {
-        for (const auto& b : buttons) {
-            if (firstWordLower(b.name) == targetFirst) {
-                outRect = b.rect;
-                return b.element;
-            }
-        }
-    }
-    if (fallbackIndex >= 0 && fallbackIndex < static_cast<int>(buttons.size())) {
-        outRect = buttons[fallbackIndex].rect;
-        return buttons[fallbackIndex].element;
-    }
-    return nullptr;
+    return withoutBounds;
 }
 
 Text cleanMenuLabel(const Text& raw) {
@@ -3162,7 +2897,6 @@ bool waitPopupClosed(HWND popup, int maxMs) {
 
 bool postClientMenuClick(HWND menuWindow, RECT row, bool activateOffscreen = false) {
     if (!menuWindow || !IsWindow(menuWindow) || IsRectEmpty(&row)) return false;
-    restoreMenuRegionForClick(menuWindow);
     if (activateOffscreen) {
         DWORD pid = 0;
         GetWindowThreadProcessId(menuWindow, &pid);
@@ -3269,16 +3003,6 @@ int findMenuCommand(IUIAutomation* uia, HMENU menu, HWND menuWindow, const TrayM
         }
     }
 
-    if (item.rawMenuIndex >= 0 && item.rawMenuIndex < count && usable(item.rawMenuIndex)) {
-        wchar_t raw[256]{};
-        if (GetMenuStringW(menu, item.rawMenuIndex, raw, ARRAYSIZE(raw), MF_BYPOSITION) == 0)
-            return item.rawMenuIndex;
-        const Text curClean = cleanMenuLabel(raw);
-        if (!curClean.empty() && !item.label.empty() &&
-            (toLowerText(curClean.c_str()).rfind(toLowerText(item.label.c_str()).substr(0, std::min<size_t>(4, item.label.size())), 0) == 0)) {
-            return item.rawMenuIndex;
-        }
-    }
     return -1;
 }
 
@@ -3294,7 +3018,6 @@ bool invokePopupMenuItem(IUIAutomation* uia, HWND popup, const TrayMenuItem& ite
             const int index = findMenuCommand(uia, menu, menuWindow, *parent);
             HMENU nextMenu = index >= 0 ? GetSubMenu(menu, index) : nullptr;
             if (!nextMenu) return false;
-            restoreMenuRegionForClick(menuWindow);
             DWORD_PTR unused{}, opened{};
             SendMessageTimeoutW(menuWindow, 0x01E5 /*MN_SELECTITEM*/, index, 0, SMTO_ABORTIFHUNG, 120, &unused);
             SendMessageTimeoutW(menuWindow, 0x01E3 /*MN_OPENHIERARCHY*/, 0, 0, SMTO_ABORTIFHUNG, 160, &opened);
@@ -3310,7 +3033,6 @@ bool invokePopupMenuItem(IUIAutomation* uia, HWND popup, const TrayMenuItem& ite
         const int index = findMenuCommand(uia, menu, menuWindow, item);
         if (index >= 0 && !GetSubMenu(menu, index)) {
             // Restore empty GDI clip region (window remains offscreen + alpha=0) so Win32 hit/state checks pass.
-            restoreMenuRegionForClick(menuWindow);
             GUITHREADINFO gti{sizeof(gti)};
             const DWORD tid = GetWindowThreadProcessId(menuWindow, nullptr);
             HWND menuOwner = (tid && GetGUIThreadInfo(tid, &gti) && IsWindow(gti.hwndMenuOwner)) ? gti.hwndMenuOwner : nullptr;
@@ -3392,7 +3114,6 @@ bool invokePopupMenuItem(IUIAutomation* uia, HWND popup, const TrayMenuItem& ite
         }
     }
 
-    restoreMenuRegionForClick(activePopup);
 
     const auto uiaList = collectUiaMenuEntriesDeep(uia, activePopup, false, scopeRoot.Get());
     const UiaMenuEntry* matched = nullptr;
@@ -3409,10 +3130,6 @@ bool invokePopupMenuItem(IUIAutomation* uia, HWND popup, const TrayMenuItem& ite
                 break;
             }
         }
-    }
-    if (!matched && item.rawMenuIndex >= 0 && item.rawMenuIndex < static_cast<int>(uiaList.size())) {
-        const auto& cand = uiaList[item.rawMenuIndex];
-        if (!cand.separator && cand.enabled) matched = &cand;
     }
 
     if (matched) {
@@ -3509,23 +3226,6 @@ bool invokePopupMenuItem(IUIAutomation* uia, HWND popup, const TrayMenuItem& ite
     return false;
 }
 
-void sendContextMenuKey() {
-    INPUT keys[2]{};
-    keys[0].type = keys[1].type = INPUT_KEYBOARD;
-    keys[0].ki.wVk = keys[1].ki.wVk = VK_APPS;
-    keys[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(ARRAYSIZE(keys), keys, sizeof(INPUT));
-}
-
-void sendShiftF10Key() {
-    INPUT keys[4]{};
-    for (auto& k : keys) k.type = INPUT_KEYBOARD;
-    keys[0].ki.wVk = keys[3].ki.wVk = VK_SHIFT;
-    keys[1].ki.wVk = keys[2].ki.wVk = VK_F10;
-    keys[2].ki.dwFlags = keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(ARRAYSIZE(keys), keys, sizeof(INPUT));
-}
-
 void cloakTaskbarForTempReveal(HWND taskbar) {
     if (!taskbar || !IsWindow(taskbar)) return;
     const HANDLE selfMarker = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentProcessId()));
@@ -3545,8 +3245,8 @@ void cloakTaskbarForTempReveal(HWND taskbar) {
     }
 }
 
-// ---------- Serialized STA TrayWorker (ZERO COM/UIA/Sleep on UI thread!) ----------
-enum class TrayJobKind { Capture, LeftClick, RightClickMenu, ExecuteMenu, DismissCleanup };
+// Explorer interactions are serialized on the tray worker.
+enum class TrayJobKind { Capture, LeftClick, RightClickMenu, ExecuteMenu, DismissCleanup, ShowWindowsTray };
 
 struct TrayJob {
     TrayJobKind kind = TrayJobKind::Capture;
@@ -3555,7 +3255,6 @@ struct TrayJob {
     HWND panelHwnd{};
     HICON vetraIcon{};
     bool forceReload = false;
-    size_t existingCount = 0;
     int iconIndex = -1;
     TrayItem item;
     POINT clickPt{};
@@ -3569,10 +3268,8 @@ struct TrayWorkerResult {
     uint64_t generation = 0;
     bool ok = false;
     bool executed = false;
-    bool revealedTaskbar = false;
     int iconIndex = -1;
     HWND lastPopupHwnd{};
-    Text actionName;
     std::vector<TrayItem> items;
     std::vector<TrayMenuItem> menuItems;
 };
@@ -3586,11 +3283,20 @@ std::atomic<bool> gWorkerShutdown{false};
 HANDLE gCancelEvent = nullptr;
 
 std::mutex gResultMutex;
-std::queue<TrayWorkerResult> gWorkerResults;
+std::optional<TrayWorkerResult> gWorkerResult;
 
 bool jobCancelled(uint64_t seq) {
     return gWorkerShutdown.load(std::memory_order_acquire) ||
         gActiveJobSeq.load(std::memory_order_acquire) != seq;
+}
+
+void publishTrayResult(const TrayJob& job, uint64_t seq, TrayWorkerResult result) {
+    if (!job.notifyHwnd || jobCancelled(seq)) return;
+    std::lock_guard lock(gResultMutex);
+    if (jobCancelled(seq)) return;
+    const bool wake = !gWorkerResult;
+    gWorkerResult = std::move(result);
+    if (wake && !PostMessageW(job.notifyHwnd, TrayWorkerMsg, 0, 0)) gWorkerResult.reset();
 }
 
 bool hasPendingFollowupJob() {
@@ -3612,14 +3318,6 @@ bool waitInterruptible(DWORD ms, uint64_t seq, HANDLE wakeEv = nullptr) {
     return !jobCancelled(seq);
 }
 
-void restoreClampedCursorIfNeeded(POINT savedCursor) {
-    if (savedCursor.x <= 40 && savedCursor.y <= 40) return;
-    POINT cur{};
-    if (GetCursorPos(&cur) && cur.x <= 4 && cur.y <= 4) {
-        SetCursorPos(savedCursor.x, savedCursor.y);
-    }
-}
-
 void moveCloakedMenusToDeferred(bool executed) {
     std::vector<HWND> cloakedHwnds;
     {
@@ -3637,35 +3335,36 @@ void moveCloakedMenusToDeferred(bool executed) {
     }
 }
 
+void revealTrayTaskbar(HWND taskbar, uint64_t seq, bool& revealed) {
+    if (IsWindowVisible(taskbar) || jobCancelled(seq)) return;
+    cloakTaskbarForTempReveal(taskbar);
+    gGuardHideTaskbar.store(true, std::memory_order_relaxed);
+    ShowWindowAsync(taskbar, SW_SHOWNOACTIVATE);
+    revealed = true;
+    for (int attempt = 0; attempt < 24 && !IsWindowVisible(taskbar) && !jobCancelled(seq); ++attempt)
+        waitInterruptible(3, seq);
+}
+
 HWND ensureOverflowOpen(IUIAutomation* uia, HWND taskbar, ComPtr<IUIAutomationElement>& cachedChevron,
                         HWND& cachedTaskbar, HANDLE ovReadyEv, uint64_t seq, bool& outRevealed) {
     if (HWND already = findVisibleOverflow()) {
-        moveOverflowOffscreen(already, true);
+        moveOverflowOffscreen(already);
         return already;
     }
     if (!taskbar || !IsWindow(taskbar) || !uia || jobCancelled(seq)) return nullptr;
 
     if (const HWND hiddenOv = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
-        moveOverflowOffscreen(hiddenOv, true);
+        moveOverflowOffscreen(hiddenOv);
     }
 
-    if (!IsWindowVisible(taskbar)) {
-        cloakTaskbarForTempReveal(taskbar);
-        gGuardHideTaskbar.store(true, std::memory_order_relaxed);
-        ShowWindowAsync(taskbar, SW_SHOWNOACTIVATE);
-        outRevealed = true;
-        // Wait for Explorer to actually realize Shell_TrayWnd before walking its UIA tree (usually 2-8ms).
-        for (int w = 0; w < 24 && !IsWindowVisible(taskbar) && !jobCancelled(seq); ++w) {
-            waitInterruptible(3, seq);
-        }
-    }
+    revealTrayTaskbar(taskbar, seq, outRevealed);
     if (jobCancelled(seq)) return nullptr;
 
     auto waitForOverflow = [&](int maxMs) -> HWND {
         const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(maxMs);
         while (!jobCancelled(seq)) {
             if (HWND ov = findVisibleOverflow()) {
-                moveOverflowOffscreen(ov, true);
+                moveOverflowOffscreen(ov);
                 return ov;
             }
             const ULONGLONG nowTick = GetTickCount64();
@@ -3674,7 +3373,7 @@ HWND ensureOverflowOpen(IUIAutomation* uia, HWND taskbar, ComPtr<IUIAutomationEl
             waitInterruptible(slice, seq, ovReadyEv);
         }
         HWND ov = findVisibleOverflow();
-        if (ov) moveOverflowOffscreen(ov, true);
+        if (ov) moveOverflowOffscreen(ov);
         return ov;
     };
 
@@ -3712,7 +3411,7 @@ HWND ensureOverflowOpen(IUIAutomation* uia, HWND taskbar, ComPtr<IUIAutomationEl
     }
 
     if (overflow) {
-        moveOverflowOffscreen(overflow, true);
+        moveOverflowOffscreen(overflow);
         if (outRevealed && IsWindowVisible(taskbar)) {
             ShowWindowAsync(taskbar, SW_HIDE);
         }
@@ -3720,92 +3419,137 @@ HWND ensureOverflowOpen(IUIAutomation* uia, HWND taskbar, ComPtr<IUIAutomationEl
     return overflow;
 }
 
-// Deadlock-free, zero-ClipCursor context menu trigger running purely on TrayWorker STA thread.
-void triggerOffscreenContextMenu(PopupDetectContext& ctx, HWND hostWnd, IUIAutomationElement* target,
-                                 POINT savedCursor, HANDLE popupReadyEv, uint64_t seq, bool useShiftF10) {
-    ScopedHighResTimer hiRes;
-    const bool hostIsOverflow = hostWnd && isOverflowWindow(hostWnd);
-    if (hostIsOverflow) moveOverflowOffscreen(hostWnd, true);
-
-    DWORD hostPid = 0;
-    if (hostWnd) GetWindowThreadProcessId(hostWnd, &hostPid);
-    if (hostPid) AllowSetForegroundWindow(hostPid);
-    AllowSetForegroundWindow(ASFW_ANY);
-
-    // 1. Focus host window with isolated safeSetForeground (AttachThreadInput ALWAYS detached before COM/UIA!).
-    if (hostWnd) safeSetForeground(hostWnd);
-    if (hostIsOverflow) moveOverflowOffscreen(hostWnd, true);
-
-    // 2. Focus the exact target icon via UIA (ZERO AttachThreadInput, ZERO ClipCursor!).
-    if (target && !jobCancelled(seq)) {
-        target->SetFocus();
-        for (int wait = 0; wait < 15 && !jobCancelled(seq); ++wait) {
-            if (hostIsOverflow) moveOverflowOffscreen(hostWnd, true);
-            BOOL focused = FALSE;
-            if (SUCCEEDED(target->get_CurrentHasKeyboardFocus(&focused)) && focused) break;
-            if (wait == 6) {
-                if (hostWnd) safeSetForeground(hostWnd);
-                target->SetFocus();
-            }
-            waitInterruptible(3, seq);
-        }
-    }
-    if (jobCancelled(seq)) return;
-
-    // 3. Re-verify overflow is offscreen & foreground right before keystroke, then send VK_APPS / Shift+F10.
-    if (hostIsOverflow) moveOverflowOffscreen(hostWnd, true);
-    if (hostWnd && GetForegroundWindow() != hostWnd) safeSetForeground(hostWnd);
-    if (popupReadyEv) ResetEvent(popupReadyEv);
-
-    if (useShiftF10) sendShiftF10Key();
-    else sendContextMenuKey();
-
-    // 4. Event-driven wait for popup (returns in 3-20ms on Win32/Electron, up to 170ms for slow apps).
-    const ULONGLONG deadline = GetTickCount64() + 170ULL;
-    for (int step = 0; !jobCancelled(seq); ++step) {
-        if (hostIsOverflow && IsWindow(hostWnd)) moveOverflowOffscreen(hostWnd, true);
-        if (step <= 6) restoreClampedCursorIfNeeded(savedCursor);
-        adoptGuardDetectedMenu(ctx);
-        fastScanAndCloakPopups(ctx, (step % 4) == 0);
-        if (ctx.capturedMenuHwnd && IsWindowVisible(ctx.capturedMenuHwnd)) {
-            waitInterruptible(4, seq);
-            fastScanAndCloakPopups(ctx, false);
-            break;
-        }
-        const ULONGLONG nowTick = GetTickCount64();
-        if (nowTick >= deadline) break;
-        waitInterruptible(static_cast<DWORD>(std::min<ULONGLONG>(6, deadline - nowTick)), seq, popupReadyEv);
-    }
-    restoreClampedCursorIfNeeded(savedCursor);
+HWND trayInputWindow(HWND host) {
+    if (const HWND bridge = FindWindowExW(host, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr))
+        return bridge;
+    return host;
 }
 
-ComPtr<IUIAutomationElement> locateOverflowTarget(IUIAutomation* uia, HWND overflow, const Text& name, int fallbackIdx, uint64_t seq) {
-    RECT btnRect{};
-    std::vector<OverflowButton> buttons;
-    for (int tries = 0; tries < 8 && !jobCancelled(seq); ++tries) {
-        buttons = collectOverflowButtonsWithUia(uia, overflow);
-        if (!buttons.empty()) break;
-        waitInterruptible(6, seq);
+class TrayMenuCursorGuard {
+    RECT previous{};
+    RECT bounds{};
+    bool active = false;
+
+public:
+    TrayMenuCursorGuard() {
+        POINT cursor{};
+        if (!GetClipCursor(&previous) || !GetCursorPos(&cursor) || !PtInRect(&previous, cursor)) return;
+        bounds = {cursor.x, cursor.y, cursor.x + 1, cursor.y + 1};
+        active = ClipCursor(&bounds) != FALSE;
     }
-    ComPtr<IUIAutomationElement> target = matchOverflowButton(buttons, name, fallbackIdx, btnRect);
-    if (!target && buttons.size() >= 12 && !jobCancelled(seq)) {
+    ~TrayMenuCursorGuard() {
+        RECT current{};
+        if (!active || !GetClipCursor(&current) || !EqualRect(&current, &bounds)) return;
+        const LONG left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const LONG top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const RECT desktop{left, top, left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            top + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+        ClipCursor(EqualRect(&previous, &desktop) ? nullptr : &previous);
+    }
+    explicit operator bool() const { return active; }
+    TrayMenuCursorGuard(const TrayMenuCursorGuard&) = delete;
+    TrayMenuCursorGuard& operator=(const TrayMenuCursorGuard&) = delete;
+};
+
+bool postFocusedTrayMenuKey(HWND host, IUIAutomationElement* target, uint64_t seq, HANDLE popupReady = nullptr) {
+    if (!target || jobCancelled(seq) || !IsWindowVisible(host)) return false;
+    DWORD shellPid = 0;
+    const DWORD shellThread = GetWindowThreadProcessId(host, &shellPid);
+    if (!shellThread) return false;
+    AllowSetForegroundWindow(shellPid);
+    safeSetForeground(host);
+    if (FAILED(target->SetFocus())) return false;
+
+    for (int attempt = 0; attempt < 4 && !jobCancelled(seq); ++attempt) {
+        BOOL focused = FALSE;
+        if (SUCCEEDED(target->get_CurrentHasKeyboardFocus(&focused)) && focused) {
+            DWORD foregroundPid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &foregroundPid);
+            if (foregroundPid != shellPid || jobCancelled(seq)) return false;
+
+            GUITHREADINFO info{sizeof(info)};
+            GetGUIThreadInfo(shellThread, &info);
+            HWND receiver = info.hwndFocus;
+            if (receiver != host && !IsChild(host, receiver)) receiver = trayInputWindow(host);
+
+            // Explorer can reposition the cursor while handling the context key even when
+            // it is posted directly. Keep the scope limited to dispatch, never to UIA or menu reads.
+            constexpr LPARAM extended = 1L << 24;
+            constexpr LPARAM released = (1UL << 30) | (1UL << 31);
+            const LPARAM key = 1 | (MapVirtualKeyW(VK_APPS, MAPVK_VK_TO_VSC) << 16) | extended;
+            ScopedHighResTimer timer;
+            const TrayMenuCursorGuard cursor;
+            if (!cursor) return false;
+            const bool posted = PostMessageW(receiver, WM_KEYDOWN, VK_APPS, key) &&
+                PostMessageW(receiver, WM_KEYUP, VK_APPS, key | released);
+            if (posted) waitInterruptible(64, seq, popupReady);
+            return posted;
+        }
+        waitInterruptible(8, seq);
+    }
+    return false;
+}
+
+bool postTrayContextClick(HWND host, const RECT& rect, bool contextMessage = false) {
+    if (IsRectEmpty(&rect) || !IsWindowVisible(host)) return false;
+    POINT point{(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
+    RECT hostRect{};
+    if (!GetWindowRect(host, &hostRect) || !PtInRect(&hostRect, point)) return false;
+    HWND receiver = trayInputWindow(host);
+    RECT bridgeBounds{};
+    if (!GetWindowRect(receiver, &bridgeBounds) || !PtInRect(&bridgeBounds, point)) receiver = host;
+    // Both window messages carry an explicit location and leave physical input alone.
+    if (contextMessage)
+        return PostMessageW(receiver, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(receiver), MAKELPARAM(point.x, point.y));
+    if (!ScreenToClient(receiver, &point)) return false;
+    const LPARAM packed = MAKELPARAM(point.x, point.y);
+    return PostMessageW(receiver, WM_RBUTTONDOWN, MK_RBUTTON, packed) &&
+        PostMessageW(receiver, WM_RBUTTONUP, 0, packed);
+}
+
+std::vector<OverflowButton> collectSettledOverflowButtons(IUIAutomation* uia, HWND overflow, uint64_t seq) {
+    const auto started = GetTickCount64();
+    std::vector<OverflowButton> best;
+    int stable = 0;
+    // Explorer exposes rows incrementally while the overflow opens. The first nonempty snapshot
+    // can contain only the first row, with no scroll pattern available yet.
+    for (int pass = 0; pass < 12 && !jobCancelled(seq); ++pass) {
+        auto buttons = collectOverflowButtonsWithUia(uia, overflow);
+        const bool same = !buttons.empty() && buttons.size() == best.size() &&
+            std::equal(buttons.begin(), buttons.end(), best.begin(), [](const auto& left, const auto& right) {
+                return left.name == right.name && EqualRect(&left.rect, &right.rect);
+            });
+        stable = same ? stable + 1 : 0;
+        if (buttons.size() >= best.size()) best = std::move(buttons);
+        const auto elapsed = GetTickCount64() - started;
+        if ((stable >= 3 && elapsed >= 155) || elapsed >= 300) break;
+        waitInterruptible(24, seq);
+    }
+    return best;
+}
+
+std::optional<OverflowButton> locateOverflowTarget(IUIAutomation* uia, HWND overflow, const TrayItem& item,
+                                                    const std::vector<NotifyIconEntry>& registry, uint64_t seq) {
+    if (jobCancelled(seq)) return std::nullopt;
+    const auto visible = collectOverflowButtonsWithUia(uia, overflow);
+    if (const auto* target = matchOverflowButton(visible, item, registry)) return *target;
+    const auto buttons = collectSettledOverflowButtons(uia, overflow, seq);
+    if (const auto* target = matchOverflowButton(buttons, item, registry)) return *target;
+    if (!buttons.empty() && !jobCancelled(seq)) {
         if (auto scroller = findOverflowVerticalScroller(uia, overflow)) {
             scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0);
-            waitInterruptible(12, seq);
-            for (int step = 0; step < 8 && !target && !jobCancelled(seq); ++step) {
-                auto pageBtns = collectOverflowButtonsWithUia(uia, overflow);
-                target = matchOverflowButton(pageBtns, name, -1, btnRect);
-                if (target) break;
-                double curPct = 100.0;
-                if (FAILED(scroller->get_CurrentVerticalScrollPercent(&curPct)) || curPct >= 99.0) break;
-                if (FAILED(scroller->Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement))) {
-                    scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, std::min(100.0, curPct + 35.0));
-                }
+            waitInterruptible(14, seq);
+            for (int step = 0; step < 8 && !jobCancelled(seq); ++step) {
+                const auto page = collectOverflowButtonsWithUia(uia, overflow);
+                if (const auto* target = matchOverflowButton(page, item, registry)) return *target;
+                double current = 100.0;
+                if (FAILED(scroller->get_CurrentVerticalScrollPercent(&current)) || current >= 99.0) break;
+                if (FAILED(scroller->Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement))) break;
                 waitInterruptible(14, seq);
             }
         }
     }
-    return target;
+    return std::nullopt;
 }
 
 void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
@@ -3815,7 +3559,6 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
     res.kind = job.kind;
     res.generation = job.generation;
     res.iconIndex = job.iconIndex;
-    res.actionName = job.item.name;
 
     gGuardNotifyHwnd.store(job.notifyHwnd, std::memory_order_relaxed);
     gGuardPanelHwnd.store(job.panelHwnd, std::memory_order_relaxed);
@@ -3834,121 +3577,67 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
         return;
     }
 
+    if (jobCancelled(seq)) return;
+
     if (job.kind == TrayJobKind::Capture) {
         ScopedHighResTimer hiRes;
         if (job.forceReload) {
             std::lock_guard lock(gTrayCacheMutex);
             gTrayIconBitmapCache.clear();
-            gNotifyRegistryLoaded = false;
+            gNotifyRegistryAt = 0;
         }
         if (tryCaptureClassicTray(res.items, job.forceReload)) {
             res.ok = true;
-            if (!jobCancelled(seq) && job.notifyHwnd) {
-                {
-                    std::lock_guard lock(gResultMutex);
-                    gWorkerResults.push(std::move(res));
-                }
-                PostMessageW(job.notifyHwnd, TrayWorkerMsg, 0, 0);
-            }
+            publishTrayResult(job, seq, std::move(res));
             return;
         }
         if (!taskbar || !uia || jobCancelled(seq)) {
-            if (!jobCancelled(seq) && job.notifyHwnd) {
-                {
-                    std::lock_guard lock(gResultMutex);
-                    gWorkerResults.push(std::move(res));
-                }
-                PostMessageW(job.notifyHwnd, TrayWorkerMsg, 0, 0);
-            }
+            publishTrayResult(job, seq, std::move(res));
             return;
         }
 
         setTrayGuardMode(explorerPid, false, true);
         bool revealed = false;
+        revealTrayTaskbar(taskbar, seq, revealed);
+        std::vector<OverflowButton> promoted;
+        if (!jobCancelled(seq)) promoted = collectPromotedTaskbarButtonsWithUia(uia, taskbar);
         HWND overflow = ensureOverflowOpen(uia, taskbar, cachedChevron, cachedTaskbar, ovReadyEv, seq, revealed);
-        res.revealedTaskbar = revealed;
 
-        std::vector<OverflowButton> allButtons;
-        std::vector<std::shared_ptr<Gdiplus::Bitmap>> allBitmaps;
-        std::vector<NotifyIconEntry> regEntries = cachedNotifyIconRegistry(job.forceReload);
-        bool regRefreshed = job.forceReload;
-
-        const auto canResolveWithoutPrint = [&](const Text& btnName) -> bool {
-            if (job.forceReload || btnName.empty()) return false;
-            if (lookupCachedTrayIcon(btnName)) return true;
-            const NotifyIconEntry* reg = matchNotifyRegistry(regEntries, btnName);
-            if (!reg && !regRefreshed) {
-                regEntries = cachedNotifyIconRegistry(true);
-                regRefreshed = true;
-                reg = matchNotifyRegistry(regEntries, btnName);
+        const auto registry = cachedNotifyIconRegistry();
+        const auto appendButtons = [&](const std::vector<OverflowButton>& buttons, HWND captureWindow) {
+            std::vector<std::shared_ptr<Gdiplus::Bitmap>> images;
+            if (captureWindow && std::any_of(buttons.begin(), buttons.end(), [&](const OverflowButton& button) {
+                const auto* entry = matchNotifyRegistry(registry, button.name);
+                return !entry || isDynamicStatusTrayIcon(button.name, entry);
+            })) {
+                captureOverflowIcons(captureWindow, buttons, images);
             }
-            if (!reg) return false;
-            if (isDynamicStatusTrayIcon(toLowerText(btnName.c_str()), reg->exeStemLower)) return false;
-            return reg->pngBytes > 24 || reg->exeExists;
+            for (size_t i = 0; i < buttons.size() && !jobCancelled(seq); ++i) {
+                const auto& button = buttons[i];
+                const auto* entry = matchNotifyRegistry(registry, button.name);
+                auto icon = resolveTrayIcon(button.name, job.vetraIcon, entry,
+                    i < images.size() ? images[i] : nullptr);
+                appendUniqueTrayItem(res.items, {button.name, std::move(icon), nullptr, 0, 0,
+                    button.onTaskbar, trayAppIdentity(entry)});
+            }
         };
 
         if (overflow && !jobCancelled(seq)) {
-            std::vector<OverflowButton> buttons;
-            for (int tries = 0; tries < 10 && !jobCancelled(seq); ++tries) {
-                buttons = collectOverflowButtonsWithUia(uia, overflow);
-                if (!buttons.empty()) break;
-                waitInterruptible(6, seq);
-            }
-            if (!buttons.empty() && !jobCancelled(seq) && (job.existingCount == 0 || buttons.size() < job.existingCount)) {
-                waitInterruptible(8, seq);
-                auto next = collectOverflowButtonsWithUia(uia, overflow);
-                if (next.size() > buttons.size()) buttons = std::move(next);
-            }
-            if (!buttons.empty() && !jobCancelled(seq)) {
-                ComPtr<IUIAutomationScrollPattern> scroller;
-                if (buttons.size() >= 12) scroller = findOverflowVerticalScroller(uia, overflow);
-                if (scroller) {
-                    scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0);
-                    waitInterruptible(12, seq);
-                    double lastPct = -1.0;
-                    for (int step = 0; step < 8 && !jobCancelled(seq); ++step) {
-                        auto pageBtns = collectOverflowButtonsWithUia(uia, overflow);
-                        bool pageNeedsPrint = false;
-                        for (const auto& b : pageBtns) {
-                            if (!canResolveWithoutPrint(b.name)) { pageNeedsPrint = true; break; }
-                        }
-                        std::vector<std::shared_ptr<Gdiplus::Bitmap>> pageBmps;
-                        if (pageNeedsPrint && !pageBtns.empty()) captureOverflowIcons(overflow, pageBtns, pageBmps);
-                        for (size_t i = 0; i < pageBtns.size(); ++i) {
-                            const auto& b = pageBtns[i];
-                            const bool dup = std::any_of(allButtons.begin(), allButtons.end(), [&](const OverflowButton& e) {
-                                if (!b.runtimeId.empty() && !e.runtimeId.empty()) return e.runtimeId == b.runtimeId;
-                                return e.name == b.name;
-                            });
-                            if (!dup) {
-                                allButtons.push_back(b);
-                                allBitmaps.push_back(i < pageBmps.size() ? pageBmps[i] : nullptr);
-                            }
-                        }
-                        double curPct = 100.0;
-                        if (FAILED(scroller->get_CurrentVerticalScrollPercent(&curPct)) || curPct >= 99.0) break;
-                        if (lastPct >= 0.0 && curPct <= lastPct + 0.5) break;
-                        lastPct = curPct;
-                        if (FAILED(scroller->Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement))) {
-                            scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, std::min(100.0, curPct + 35.0));
-                        }
-                        waitInterruptible(14, seq);
-                    }
-                    scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0);
-                } else {
-                    bool needPrintWindow = false;
-                    for (const auto& b : buttons) {
-                        if (!canResolveWithoutPrint(b.name)) { needPrintWindow = true; break; }
-                    }
-                    if (needPrintWindow) {
-                        for (int tries = 0; tries < 3 && !jobCancelled(seq); ++tries) {
-                            if (captureOverflowIcons(overflow, buttons, allBitmaps)) break;
-                            waitInterruptible(8, seq);
-                        }
-                    }
-                    allButtons = std::move(buttons);
-                    if (allBitmaps.size() < allButtons.size()) allBitmaps.resize(allButtons.size());
+            const auto buttons = collectSettledOverflowButtons(uia, overflow, seq);
+            ComPtr<IUIAutomationScrollPattern> scroller;
+            if (!buttons.empty() && !jobCancelled(seq)) scroller = findOverflowVerticalScroller(uia, overflow);
+            if (scroller) {
+                scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0);
+                waitInterruptible(14, seq);
+                for (int step = 0; step < 8 && !jobCancelled(seq); ++step) {
+                    appendButtons(collectSettledOverflowButtons(uia, overflow, seq), overflow);
+                    double current = 100.0;
+                    if (FAILED(scroller->get_CurrentVerticalScrollPercent(&current)) || current >= 99.0) break;
+                    if (FAILED(scroller->Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement))) break;
                 }
+                if (!jobCancelled(seq)) scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0);
+            } else if (!jobCancelled(seq)) {
+                appendButtons(buttons, overflow);
             }
         }
 
@@ -3961,92 +3650,91 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
         if (!hasPendingFollowupJob()) setTrayGuardMode(0, false, false);
 
         if (!jobCancelled(seq)) {
-            auto promoted = collectPromotedTaskbarButtonsWithUia(uia, taskbar);
-            for (auto& pBtn : promoted) {
-                const Text pLow = toLowerText(pBtn.name.c_str());
-                const bool dup = std::any_of(allButtons.begin(), allButtons.end(), [&](const OverflowButton& e) {
-                    if (!pBtn.runtimeId.empty() && !e.runtimeId.empty()) return e.runtimeId == pBtn.runtimeId;
-                    return toLowerText(e.name.c_str()) == pLow;
-                });
-                if (!dup) {
-                    allButtons.push_back(std::move(pBtn));
-                    allBitmaps.push_back(nullptr);
-                }
-            }
-            res.items.reserve(allButtons.size());
-            for (size_t i = 0; i < allButtons.size() && !jobCancelled(seq); ++i) {
-                auto captured = (i < allBitmaps.size()) ? allBitmaps[i] : nullptr;
-                std::shared_ptr<Gdiplus::Bitmap> icon = job.forceReload ? nullptr : lookupCachedTrayIcon(allButtons[i].name);
-                if (!icon) {
-                    if (!regRefreshed && !matchNotifyRegistry(regEntries, allButtons[i].name)) {
-                        regEntries = cachedNotifyIconRegistry(true);
-                        regRefreshed = true;
-                    }
-                    icon = resolveCrispTrayIcon(allButtons[i].name, job.vetraIcon, regEntries, captured);
-                    storeCachedTrayIcon(allButtons[i].name, icon);
-                }
-                res.items.push_back({allButtons[i].name, std::move(icon), nullptr, 0, 0, allButtons[i].onTaskbar});
-            }
+            appendButtons(promoted, nullptr);
             res.ok = !res.items.empty();
-            if (!jobCancelled(seq) && job.notifyHwnd) {
-                {
-                    std::lock_guard lock(gResultMutex);
-                    gWorkerResults.push(std::move(res));
-                }
-                PostMessageW(job.notifyHwnd, TrayWorkerMsg, 0, 0);
-            }
+            publishTrayResult(job, seq, std::move(res));
         }
         return;
     }
 
+    const auto registry = cachedNotifyIconRegistry();
+    if (job.kind == TrayJobKind::ShowWindowsTray) {
+        setTrayGuardMode(0, false, true);
+        if (taskbar && uia && !jobCancelled(seq)) {
+            if (!IsWindowVisible(taskbar)) ShowWindowAsync(taskbar, SW_SHOWNOACTIVATE);
+            for (int tries = 0; tries < 12 && !IsWindowVisible(taskbar) && !jobCancelled(seq); ++tries)
+                waitInterruptible(8, seq);
+            if (job.item.onTaskbar && !jobCancelled(seq)) {
+                const auto buttons = collectPromotedTaskbarButtonsWithUia(uia, taskbar);
+                if (const auto* button = matchOverflowButton(buttons, job.item, registry); button && !jobCancelled(seq))
+                    res.ok = postFocusedTrayMenuKey(taskbar, button->element.Get(), seq) ||
+                        (!jobCancelled(seq) && postTrayContextClick(taskbar, button->rect));
+            }
+            if (!res.ok && !jobCancelled(seq)) {
+                HWND overflow = findVisibleOverflow();
+                const auto waitForVisibleOverflow = [&] {
+                    for (int tries = 0; tries < 24 && !jobCancelled(seq); ++tries) {
+                        if (HWND open = findVisibleOverflow()) return open;
+                        waitInterruptible(18, seq);
+                    }
+                    return HWND{};
+                };
+                if (!overflow && !jobCancelled(seq)) {
+                    if (invokeTrayOverflowWithUia(uia, taskbar, false, &cachedChevron)) {
+                        cachedTaskbar = taskbar;
+                        overflow = waitForVisibleOverflow();
+                    }
+                    if (!overflow && !jobCancelled(seq) && invokeViaWinBWithUia(uia, taskbar))
+                        overflow = waitForVisibleOverflow();
+                }
+                if (overflow && !jobCancelled(seq)) {
+                    restoreWindowsOverflowPosition(overflow, taskbar);
+                    res.ok = true;
+                    for (int tries = 0; tries < 8 && !jobCancelled(seq); ++tries) {
+                        RECT visibleBounds{};
+                        if (GetWindowRect(overflow, &visibleBounds) && isOnAnyMonitor(visibleBounds)) break;
+                        waitInterruptible(10, seq);
+                    }
+                    if (auto button = locateOverflowTarget(uia, overflow, job.item, registry, seq);
+                        button && !jobCancelled(seq) && isOnAnyMonitor(button->rect)) {
+                        if (!postFocusedTrayMenuKey(overflow, button->element.Get(), seq) && !jobCancelled(seq))
+                            postTrayContextClick(overflow, button->rect);
+                    }
+                } else if (!jobCancelled(seq)) {
+                    res.ok = IsWindowVisible(taskbar) != FALSE;
+                }
+            }
+        }
+        publishTrayResult(job, seq, std::move(res));
+        return;
+    }
     if (job.kind == TrayJobKind::LeftClick) {
         if (!taskbar || !uia) {
-            if (!jobCancelled(seq) && job.notifyHwnd) {
-                {
-                    std::lock_guard lock(gResultMutex);
-                    gWorkerResults.push(std::move(res));
-                }
-                PostMessageW(job.notifyHwnd, TrayWorkerMsg, 0, 0);
-            }
+            publishTrayResult(job, seq, std::move(res));
             return;
         }
         setTrayGuardMode(explorerPid, false, true);
         bool revealed = false;
         HWND overflow = nullptr;
-        ComPtr<IUIAutomationElement> target;
+        std::optional<OverflowButton> target;
         if (job.item.onTaskbar) {
-            if (!IsWindowVisible(taskbar)) {
-                cloakTaskbarForTempReveal(taskbar);
-                gGuardHideTaskbar.store(true, std::memory_order_relaxed);
-                ShowWindowAsync(taskbar, SW_SHOWNOACTIVATE);
-                revealed = true;
-                for (int w = 0; w < 24 && !IsWindowVisible(taskbar) && !jobCancelled(seq); ++w) waitInterruptible(3, seq);
-            }
+            revealTrayTaskbar(taskbar, seq, revealed);
             auto promoted = collectPromotedTaskbarButtonsWithUia(uia, taskbar);
-            RECT btnRect{};
-            target = matchOverflowButton(promoted, job.item.name, -1, btnRect);
+            if (const auto* match = matchOverflowButton(promoted, job.item, registry)) target = *match;
         }
         if (!target && !jobCancelled(seq)) {
             overflow = ensureOverflowOpen(uia, taskbar, cachedChevron, cachedTaskbar, ovReadyEv, seq, revealed);
-            if (overflow) target = locateOverflowTarget(uia, overflow, job.item.name, job.iconIndex, seq);
+            if (overflow) target = locateOverflowTarget(uia, overflow, job.item, registry, seq);
         }
         if (target && !jobCancelled(seq)) {
             AllowSetForegroundWindow(ASFW_ANY);
-            tryInvoke(target.Get());
-            res.ok = true;
+            res.ok = tryInvoke(target->element.Get());
         }
         if (overflow) dismissOverflowWindow(overflow, nullptr, uia, taskbar, true, cachedChevron.Get());
         if (revealed && IsWindowVisible(taskbar)) ShowWindowAsync(taskbar, SW_HIDE);
         gGuardHideTaskbar.store(false, std::memory_order_relaxed);
         setTrayGuardMode(0, false, false);
-        res.revealedTaskbar = revealed;
-        if (!jobCancelled(seq) && job.notifyHwnd) {
-            {
-                std::lock_guard lock(gResultMutex);
-                gWorkerResults.push(std::move(res));
-            }
-            PostMessageW(job.notifyHwnd, TrayWorkerMsg, 0, 0);
-        }
+        publishTrayResult(job, seq, std::move(res));
         return;
     }
 
@@ -4061,25 +3749,32 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
     ctx.actionPoint = job.clickPt;
     ctx.nativeClick = job.clickPt;
     ctx.executeMode = isExecute;
-    if (const auto* reg = matchNotifyRegistry(cachedNotifyIconRegistry(false), job.item.name)) {
-        ctx.expectedStem = reg->exeStemLower;
-    }
+    if (const auto* entry = matchNotifyRegistry(registry, job.item.name)) ctx.expectedStem = entry->exeStemLower;
 
     bool revealed = false;
     HWND overflow = nullptr;
     HWND hostWnd = nullptr;
-    ComPtr<IUIAutomationElement> target;
+    std::optional<OverflowButton> target;
 
     const auto runPopupCaptureOrExecute = [&]() -> bool {
-        for (int tries = 0; tries < 22 && !jobCancelled(seq); ++tries) {
-            if (overflow && IsWindow(overflow)) moveOverflowOffscreen(overflow, true);
+        const auto deadline = GetTickCount64() + 420;
+        int readAttempts = 0;
+        HWND lastRead = nullptr;
+        for (int tries = 0; GetTickCount64() < deadline && !jobCancelled(seq); ++tries) {
+            if (overflow && IsWindow(overflow)) moveOverflowOffscreen(overflow);
             adoptGuardDetectedMenu(ctx);
             fastScanAndCloakPopups(ctx, (tries % 2) == 0);
             if (ctx.capturedMenuHwnd && !IsWindowVisible(ctx.capturedMenuHwnd)) {
                 ctx.capturedMenuHwnd = nullptr;
             }
             if (ctx.capturedMenuHwnd && IsWindowVisible(ctx.capturedMenuHwnd)) {
+                ctx.sawPopup = true;
+                if (lastRead != ctx.capturedMenuHwnd) {
+                    lastRead = ctx.capturedMenuHwnd;
+                    readAttempts = 0;
+                }
                 if (!isExecute) {
+                    if (++readAttempts > 3) return false;
                     auto items = extractPopupMenuItems(uia, ctx.capturedMenuHwnd);
                     if (!items.empty()) {
                         res.lastPopupHwnd = ctx.capturedMenuHwnd;
@@ -4087,7 +3782,7 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
                         res.ok = true;
                         return true;
                     }
-                    if (!isWin32MenuClass(ctx.capturedMenuHwnd) && tries == 6) {
+                    if (!isWin32MenuClass(ctx.capturedMenuHwnd) && readAttempts == 2) {
                         const HWND emptyCand = ctx.capturedMenuHwnd;
                         ctx.ignoredPopups.push_back(emptyCand);
                         {
@@ -4110,72 +3805,66 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
                         res.executed = true;
                         return true;
                     }
-                    if (isWin32MenuClass(ctx.capturedMenuHwnd) && tries >= 4) break;
+                    return false;
                 }
             }
-            waitInterruptible(10, seq, popReadyEv);
+            waitInterruptible(ctx.sawPopup ? 24 : 12, seq, popReadyEv);
         }
         return false;
     };
 
-    bool completed = false;
     if (job.item.targetHwnd && IsWindow(job.item.targetHwnd)) {
         GetWindowThreadProcessId(job.item.targetHwnd, &ctx.ownerPid);
         snapshotPreWindows(ctx);
         setTrayGuardMode(0, true, true);
         AllowSetForegroundWindow(ctx.ownerPid);
         if (popReadyEv) ResetEvent(popReadyEv);
-        if (PostMessageW(job.item.targetHwnd, job.item.callbackMsg, job.item.uid, WM_RBUTTONUP)) {
-            completed = runPopupCaptureOrExecute();
-            if (!completed && !ctx.capturedMenuHwnd && !jobCancelled(seq)) {
-                PostMessageW(job.item.targetHwnd, job.item.callbackMsg,
-                    MAKEWPARAM(job.clickPt.x, job.clickPt.y), MAKELPARAM(WM_CONTEXTMENU, job.item.uid));
-                completed = runPopupCaptureOrExecute();
-            }
+        if (!jobCancelled(seq) &&
+            PostMessageW(job.item.targetHwnd, job.item.callbackMsg, job.item.uid, WM_RBUTTONUP) &&
+            !runPopupCaptureOrExecute() && !ctx.sawPopup && !jobCancelled(seq)) {
+            PostMessageW(job.item.targetHwnd, job.item.callbackMsg,
+                MAKEWPARAM(job.clickPt.x, job.clickPt.y), MAKELPARAM(WM_CONTEXTMENU, job.item.uid));
+            runPopupCaptureOrExecute();
         }
     } else if (taskbar && uia) {
         setTrayGuardMode(explorerPid, false, true);
-        if (job.item.onTaskbar) {
-            if (!IsWindowVisible(taskbar)) {
-                cloakTaskbarForTempReveal(taskbar);
-                gGuardHideTaskbar.store(true, std::memory_order_relaxed);
-                ShowWindowAsync(taskbar, SW_SHOWNOACTIVATE);
-                revealed = true;
-                for (int w = 0; w < 24 && !IsWindowVisible(taskbar) && !jobCancelled(seq); ++w) waitInterruptible(3, seq);
+        if (job.item.onTaskbar && !jobCancelled(seq)) {
+            revealTrayTaskbar(taskbar, seq, revealed);
+            const auto promoted = collectPromotedTaskbarButtonsWithUia(uia, taskbar);
+            if (const auto* match = matchOverflowButton(promoted, job.item, registry)) {
+                target = *match;
+                hostWnd = taskbar;
             }
-            auto promoted = collectPromotedTaskbarButtonsWithUia(uia, taskbar);
-            RECT btnRect{};
-            target = matchOverflowButton(promoted, job.item.name, -1, btnRect);
-            if (target) hostWnd = taskbar;
         }
         if (!target && !jobCancelled(seq)) {
             overflow = ensureOverflowOpen(uia, taskbar, cachedChevron, cachedTaskbar, ovReadyEv, seq, revealed);
             if (overflow) {
-                target = locateOverflowTarget(uia, overflow, job.item.name, job.iconIndex, seq);
+                target = locateOverflowTarget(uia, overflow, job.item, registry, seq);
                 hostWnd = overflow;
             }
         }
         if (target && hostWnd && !jobCancelled(seq)) {
             snapshotPreWindows(ctx);
             setTrayGuardMode(explorerPid, true, true);
-            triggerOffscreenContextMenu(ctx, hostWnd, target.Get(), job.clickPt, popReadyEv, seq, false);
-            if (revealed && hostWnd == taskbar && IsWindowVisible(taskbar)) ShowWindowAsync(taskbar, SW_HIDE);
-            completed = runPopupCaptureOrExecute();
-
-            // Single clean Shift+F10 retry if no popup appeared on VK_APPS.
-            if (!completed && !ctx.capturedMenuHwnd && !jobCancelled(seq)) {
-                if (overflow && IsWindowVisible(overflow)) {
-                    auto retryTarget = locateOverflowTarget(uia, overflow, job.item.name, job.iconIndex, seq);
-                    if (retryTarget) {
-                        triggerOffscreenContextMenu(ctx, overflow, retryTarget.Get(), job.clickPt, popReadyEv, seq, true);
-                        completed = runPopupCaptureOrExecute();
-                    }
-                }
-            }
+            if (popReadyEv) ResetEvent(popReadyEv);
+            const auto postTargetMenu = [&](bool contextMessage) {
+                if (jobCancelled(seq)) return false;
+                RECT bounds = target->rect;
+                target->element->get_CurrentBoundingRectangle(&bounds);
+                ctx.nativeClick = {(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
+                return !jobCancelled(seq) && postTrayContextClick(hostWnd, bounds, contextMessage);
+            };
+            if (postFocusedTrayMenuKey(hostWnd, target->element.Get(), seq, popReadyEv))
+                runPopupCaptureOrExecute();
+            if (!ctx.sawPopup && postTargetMenu(false))
+                runPopupCaptureOrExecute();
+            if (!ctx.sawPopup && postTargetMenu(true))
+                runPopupCaptureOrExecute();
         }
     }
 
-    // Cleanup cloaked menus & Explorer overflow cleanly BEFORE disarming TrayGuard!
+    gGuardPopupActive.store(false, std::memory_order_release);
+    // Clean up the menu before opening or focusing any other window.
     if (isExecute && res.executed) {
         moveCloakedMenusToDeferred(true);
     } else {
@@ -4197,28 +3886,28 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
     gGuardHideTaskbar.store(false, std::memory_order_relaxed);
     if (!hasPendingFollowupJob()) setTrayGuardMode(0, false, false);
 
-    res.revealedTaskbar = revealed;
-    if (!jobCancelled(seq) && job.notifyHwnd) {
-        {
-            std::lock_guard lock(gResultMutex);
-            gWorkerResults.push(std::move(res));
-        }
-        PostMessageW(job.notifyHwnd, TrayWorkerMsg, 0, 0);
+    if (!isExecute && !res.ok && !jobCancelled(seq)) {
+        res.menuItems = buildFallbackTrayMenu(job.item.name);
+        TrayMenuItem windowsItem{};
+        windowsItem.label = L"Windows menüsünü aç";
+        windowsItem.showWindowsTray = true;
+        res.menuItems.push_back(std::move(windowsItem));
     }
+    publishTrayResult(job, seq, std::move(res));
 }
 
 void ensureTrayWorkerStarted() {
     std::lock_guard lock(gWorkerMutex);
-    if (gWorkerThread.joinable()) return;
-    gWorkerShutdown.store(false, std::memory_order_release);
+    if (gWorkerShutdown.load(std::memory_order_acquire) || gWorkerThread.joinable()) return;
     if (!gCancelEvent) gCancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     gWorkerThread = std::thread([] {
-        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool canCancelCalls = SUCCEEDED(comHr) && SUCCEEDED(CoEnableCallCancellation(nullptr));
         ComPtr<IUIAutomation> uia = createUiaClient();
         ComPtr<IUIAutomationElement> cachedChevron;
         HWND cachedTaskbar = nullptr;
-        HANDLE ovReadyEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        HANDLE popReadyEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE ovReadyEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE popReadyEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         {
             std::lock_guard lk(gOverflowEventMutex);
             gOverflowReadyEvent = ovReadyEv;
@@ -4239,7 +3928,20 @@ void ensureTrayWorkerStarted() {
                 seq = gActiveJobSeq.load(std::memory_order_acquire);
                 if (gCancelEvent) ResetEvent(gCancelEvent);
             }
-            executeTrayWorkerJob(job, seq, uia.Get(), cachedChevron, cachedTaskbar, ovReadyEv, popReadyEv);
+            try {
+                executeTrayWorkerJob(job, seq, uia.Get(), cachedChevron, cachedTaskbar, ovReadyEv, popReadyEv);
+            } catch (...) {
+                moveCloakedMenusToDeferred(false);
+                setTrayGuardMode(0, false, false);
+                if (gGuardHideTaskbar.exchange(false)) {
+                    if (const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr)) ShowWindowAsync(taskbar, SW_HIDE);
+                }
+                TrayWorkerResult failed{};
+                failed.kind = job.kind;
+                failed.generation = job.generation;
+                failed.iconIndex = job.iconIndex;
+                publishTrayResult(job, seq, std::move(failed));
+            }
         }
 
         {
@@ -4251,14 +3953,25 @@ void ensureTrayWorkerStarted() {
         if (popReadyEv) CloseHandle(popReadyEv);
         cachedChevron.Reset();
         uia.Reset();
+        if (canCancelCalls) CoDisableCallCancellation(nullptr);
         if (SUCCEEDED(comHr)) CoUninitialize();
     });
 }
 
 void enqueueTrayWorkerJob(TrayJob job) {
-    ensureTrayWorkerStarted();
+    try {
+        ensureTrayWorkerStarted();
+    } catch (const std::system_error&) {
+        TrayWorkerResult failed{};
+        failed.kind = job.kind;
+        failed.generation = job.generation;
+        failed.iconIndex = job.iconIndex;
+        publishTrayResult(job, gActiveJobSeq.load(), std::move(failed));
+        return;
+    }
     {
         std::lock_guard lock(gWorkerMutex);
+        if (gWorkerShutdown.load(std::memory_order_acquire)) return;
         gActiveJobSeq.fetch_add(1, std::memory_order_acq_rel);
         gPendingJob = std::move(job);
         if (gCancelEvent) SetEvent(gCancelEvent);
@@ -4291,11 +4004,14 @@ void shutdownTrayWorker() {
         if (gCancelEvent) SetEvent(gCancelEvent);
     }
     gWorkerCv.notify_one();
-    if (gWorkerThread.joinable()) gWorkerThread.join();
+    if (gWorkerThread.joinable()) {
+        CoCancelCall(GetThreadId(gWorkerThread.native_handle()), 0);
+        gWorkerThread.join();
+    }
     if (gCancelEvent) { CloseHandle(gCancelEvent); gCancelEvent = nullptr; }
     {
         std::lock_guard lock(gResultMutex);
-        while (!gWorkerResults.empty()) gWorkerResults.pop();
+        gWorkerResult.reset();
     }
 }
 }
@@ -4347,9 +4063,9 @@ void Dock::pollDeferredTrayUncloak() {
     // Non-blocking: NEVER Sleep on the UI thread!
     const ULONGLONG nowWatch = GetTickCount64();
     const bool watchingOverflow = nowWatch < gOverflowWatchUntil.load(std::memory_order_relaxed);
-    if (!trayBusy() && !trayCaptureInFlight) {
+    if (watchingOverflow && !nativeBarRevealed && !trayBusy() && !trayCaptureInFlight) {
         if (HWND lingeringOv = findVisibleOverflow()) {
-            moveOverflowOffscreen(lingeringOv, true);
+            moveOverflowOffscreen(lingeringOv);
             PostMessageW(lingeringOv, WM_ACTIVATE, WA_INACTIVE, 0);
         }
     }
@@ -4359,7 +4075,7 @@ void Dock::pollDeferredTrayUncloak() {
     {
         std::lock_guard lock(gCloakMutex);
         if (gDeferredUncloakMenus.empty()) {
-            if (!watchingOverflow && !findVisibleOverflow()) KillTimer(hwnd, TrayUncloakTick);
+            if (!watchingOverflow) KillTimer(hwnd, TrayUncloakTick);
             return;
         }
         const ULONGLONG nowTick = GetTickCount64();
@@ -4376,6 +4092,7 @@ void Dock::pollDeferredTrayUncloak() {
             }
             if (it->executed) {
                 if (nowTick - it->dismissStartedAt > 1800ULL) {
+                    toRestore.push_back(*it);
                     it = gDeferredUncloakMenus.erase(it);
                     continue;
                 }
@@ -4391,6 +4108,7 @@ void Dock::pollDeferredTrayUncloak() {
                     PostMessageW(w, WM_KEYDOWN, VK_ESCAPE, 0);
                     PostMessageW(w, WM_KEYUP, VK_ESCAPE, 0);
                 } else if (it->dismissRetries >= 4 && nowTick - it->dismissStartedAt > 2000ULL) {
+                    toRestore.push_back(*it);
                     it = gDeferredUncloakMenus.erase(it);
                     continue;
                 }
@@ -4400,7 +4118,7 @@ void Dock::pollDeferredTrayUncloak() {
         anyLeft = !gDeferredUncloakMenus.empty();
     }
     for (const auto& rec : toRestore) applyRestoreCloakedRecord(rec);
-    if (!anyLeft && !watchingOverflow && !findVisibleOverflow()) KillTimer(hwnd, TrayUncloakTick);
+    if (!anyLeft && !watchingOverflow) KillTimer(hwnd, TrayUncloakTick);
 }
 
 void Dock::stopTraySync(bool forceRestore, bool preserveExecutedPopup) {
@@ -4411,11 +4129,10 @@ void Dock::stopTraySync(bool forceRestore, bool preserveExecutedPopup) {
     trayCaptureInFlight = false;
     trayAction = TrayAction::None;
     trayPendingMenuIndex = -1;
-    trayRightClickStartedAt = 0;
 
     if (forceRestore) {
-        // App shutdown: cleanly join TrayWorker + TrayGuard and restore all cloaked records.
         shutdownTrayWorker();
+        shutdownTrayGuard();
         KillTimer(hwnd, TrayUncloakTick);
         std::vector<CloakedMenuRecord> allRecs;
         {
@@ -4426,21 +4143,6 @@ void Dock::stopTraySync(bool forceRestore, bool preserveExecutedPopup) {
             gDeferredUncloakMenus.clear();
         }
         for (const auto& rec : allRecs) applyRestoreCloakedRecord(rec);
-        if (gRestoreLayered || gRestoreOverflowRgn) {
-            HWND overflow = (gCloakedOverflow && IsWindow(gCloakedOverflow)) ? gCloakedOverflow : findAnyOverflow();
-            if (overflow && IsWindow(overflow)) {
-                if (gRestoreOverflowRgn) SetWindowRgn(overflow, nullptr, FALSE);
-                if (gRestoreLayered) {
-                    SetLayeredWindowAttributes(overflow, 0, 255, LWA_ALPHA);
-                    SetWindowLongPtrW(overflow, GWL_EXSTYLE, gOrigExStyle);
-                }
-            }
-            gCloakedOverflow = nullptr;
-            gRestoreLayered = false;
-            gRestoreOverflowRgn = false;
-        }
-        shutdownTrayGuard();
-        gSharedUia.Reset();
     } else if (hadActiveWork) {
         // Non-blocking cancel: signal TrayWorker to abort & cleanly dismiss overflow in background!
         cancelTrayWorkerJobs(hwnd, (!preserveExecutedPopup && panel && !sheetClosing) ? panel : nullptr, !preserveExecutedPopup);
@@ -4461,28 +4163,26 @@ void Dock::stopTraySync(bool forceRestore, bool preserveExecutedPopup) {
         if (ex & WS_EX_TRANSPARENT) SetWindowLongPtrW(panel, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
         if (!IsWindowVisible(panel)) ShowWindow(panel, SW_SHOW);
     }
-    if (trayNeedsReveal) {
-        trayNeedsReveal = false;
-        if (!nativeBarRevealed) shellTaskbar.hide();
-    }
 }
 
 void Dock::showSystemTray(float x) {
+    if (nativeTrayOpen || nativeFlyout == NativeFlyout::Tray) {
+        KillTimer(hwnd, 8);
+        nativeTrayOpen = false;
+        nativeFlyout = NativeFlyout::None;
+        nativeBarRevealed = false;
+        ++trayActionGen;
+        cancelTrayWorkerJobs(hwnd, nullptr, true);
+        shellTaskbar.hide();
+    }
     if (panel && page == SystemTray && !sheetClosing) {
         close();
         return;
     }
-    if (trayIcons.empty()) {
-        std::lock_guard lock(gWarmupTrayMutex);
-        if (gWarmupTrayItems && !gWarmupTrayItems->empty()) {
-            trayIcons = std::move(*gWarmupTrayItems);
-            gWarmupTrayItems.reset();
-        }
-    }
     trayMenuIconIndex = -1;
     trayPendingMenuIndex = -1;
     trayMenuPath.clear();
-    trayMenuLoading = trayMenuUnavailable = false;
+    trayMenuLoading = false;
     trayMenuItems.clear();
     trayLastPopupHwnd = nullptr;
     trayLoading = trayIcons.empty();
@@ -4491,16 +4191,21 @@ void Dock::showSystemTray(float x) {
 }
 
 void Dock::refreshSystemTray(bool forceReload) {
+    if (trayCaptureInFlight && (!forceReload || trayCaptureForce)) return;
+    const bool wasShowingMenu = trayMenuIconIndex >= 0;
     if (trayBusy()) stopTraySync();
     trayMenuIconIndex = -1;
     trayPendingMenuIndex = -1;
     trayMenuPath.clear();
-    trayMenuLoading = trayMenuUnavailable = false;
+    trayMenuLoading = false;
     trayMenuItems.clear();
     trayLastPopupHwnd = nullptr;
     listOffset = 0;
     trayLoading = trayIcons.empty();
-    if (forceReload && panel && page == SystemTray) paintSheet();
+    if (forceReload && panel && page == SystemTray) {
+        if (wasShowingMenu) positionSheet();
+        else paintSheet();
+    }
 
     if (!FindWindowW(L"Shell_TrayWnd", nullptr) && !FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
         trayLoading = false;
@@ -4510,6 +4215,7 @@ void Dock::refreshSystemTray(bool forceReload) {
     }
 
     trayCaptureInFlight = true;
+    trayCaptureForce = forceReload;
     TrayJob job{};
     job.kind = TrayJobKind::Capture;
     job.generation = ++trayCaptureGen;
@@ -4517,104 +4223,87 @@ void Dock::refreshSystemTray(bool forceReload) {
     job.panelHwnd = panel;
     job.vetraIcon = appIcon;
     job.forceReload = forceReload;
-    job.existingCount = trayIcons.size();
     enqueueTrayWorkerJob(std::move(job));
 }
 
-void Dock::pollTrayCapture() {
-    if (trayIcons.empty() && !trayBusy()) {
-        std::vector<TrayItem> warmed;
-        {
-            std::lock_guard lock(gWarmupTrayMutex);
-            if (gWarmupTrayItems && !gWarmupTrayItems->empty()) {
-                warmed = std::move(*gWarmupTrayItems);
-                gWarmupTrayItems.reset();
-            }
-        }
-        if (!warmed.empty()) {
-            trayIcons = std::move(warmed);
-            trayLoading = false;
-            if (panel && page == SystemTray && !sheetClosing && trayMenuIconIndex < 0 && trayPendingMenuIndex < 0)
-                positionSheet();
-        }
-    }
-    pollTrayWorker();
-}
-
 void Dock::pollTrayWorker() {
-    std::vector<TrayWorkerResult> batch;
+    std::optional<TrayWorkerResult> result;
     {
         std::lock_guard lock(gResultMutex);
-        while (!gWorkerResults.empty()) {
-            batch.push_back(std::move(gWorkerResults.front()));
-            gWorkerResults.pop();
-        }
+        result.swap(gWorkerResult);
     }
-    if (batch.empty()) return;
-
-    for (auto& res : batch) {
-        if (res.revealedTaskbar && !nativeBarRevealed) shellTaskbar.hide();
-
-        if (res.kind == TrayJobKind::Capture) {
-            if (res.generation != trayCaptureGen) continue;
-            trayCaptureInFlight = false;
-            if (res.ok) {
-                const auto oldGrid = trayGridLayout();
-                const bool wasEmpty = trayIcons.empty();
-                bool listChanged = res.items.size() != trayIcons.size();
-                if (!listChanged) {
-                    for (size_t i = 0; i < res.items.size(); ++i) {
-                        if (res.items[i].name != trayIcons[i].name ||
-                            res.items[i].onTaskbar != trayIcons[i].onTaskbar ||
-                            (!trayIcons[i].icon && res.items[i].icon)) {
-                            listChanged = true;
-                            break;
+    if (result) {
+        const auto apply = [&] {
+            auto& res = *result;
+            if (res.kind == TrayJobKind::Capture) {
+                if (res.generation != trayCaptureGen) return;
+                trayCaptureInFlight = false;
+                if (res.ok) {
+                    const auto oldGrid = trayGridLayout();
+                    const bool wasEmpty = trayIcons.empty();
+                    bool listChanged = res.items.size() != trayIcons.size();
+                    if (!listChanged) {
+                        for (size_t i = 0; i < res.items.size(); ++i) {
+                            if (res.items[i].name != trayIcons[i].name ||
+                                res.items[i].onTaskbar != trayIcons[i].onTaskbar ||
+                                res.items[i].identity != trayIcons[i].identity ||
+                                res.items[i].icon != trayIcons[i].icon) {
+                                listChanged = true;
+                                break;
+                            }
                         }
                     }
-                }
-                trayIcons = std::move(res.items);
-                const auto newGrid = trayGridLayout();
-                const bool dimsChanged = wasEmpty || oldGrid.cols != newGrid.cols || oldGrid.visibleRows != newGrid.visibleRows;
-                trayLoading = false;
-                if (panel && page == SystemTray && !sheetClosing && trayMenuIconIndex < 0 && trayPendingMenuIndex < 0) {
-                    if (dimsChanged) {
-                        triggerSheetContentAnim(0.f, 5.f);
-                        positionSheet();
-                    } else if (listChanged) {
-                        paintSheet();
+                    trayIcons = std::move(res.items);
+                    const auto newGrid = trayGridLayout();
+                    const bool dimsChanged = wasEmpty || oldGrid.cols != newGrid.cols || oldGrid.visibleRows != newGrid.visibleRows;
+                    trayLoading = false;
+                    if (panel && page == SystemTray && !sheetClosing && trayMenuIconIndex < 0 && trayPendingMenuIndex < 0) {
+                        if (dimsChanged) {
+                            triggerSheetContentAnim(0.f, 5.f);
+                            positionSheet();
+                        } else if (listChanged) {
+                            paintSheet();
+                        }
+                        const HWND fg = GetForegroundWindow();
+                        if (!fg || isTrayShellWindow(fg)) SetForegroundWindow(panel);
                     }
-                    const HWND fg = GetForegroundWindow();
-                    if (!fg || isTrayShellWindow(fg)) SetForegroundWindow(panel);
+                } else {
+                    trayLoading = false;
+                    if (panel && page == SystemTray && !sheetClosing && trayMenuIconIndex < 0 && trayPendingMenuIndex < 0)
+                        paintSheet();
                 }
-            } else {
-                trayLoading = false;
-                if (panel && page == SystemTray && !sheetClosing && trayMenuIconIndex < 0 && trayPendingMenuIndex < 0)
-                    paintSheet();
+                return;
             }
-            continue;
-        }
 
-        if (res.generation != trayActionGen) continue;
-        KillTimer(hwnd, TraySyncTick);
+            if (res.generation != trayActionGen) return;
+            if (res.kind == TrayJobKind::ShowWindowsTray) {
+                if (!res.ok && nativeTrayOpen) {
+                    nativeFlyoutTries = 0;
+                    updateNativeFlyout();
+                }
+                return;
+            }
+            KillTimer(hwnd, TraySyncTick);
 
-        if (res.kind == TrayJobKind::LeftClick) {
-            trayAction = TrayAction::None;
-            continue;
-        }
+            if (res.kind == TrayJobKind::LeftClick) {
+                trayAction = TrayAction::None;
+                return;
+            }
 
-        if (res.kind == TrayJobKind::RightClickMenu) {
-            trayLastPopupHwnd = res.lastPopupHwnd;
-            trayMenuItems = std::move(res.menuItems);
-            trayActionName = res.actionName;
-            trayPendingMenuIndex = res.iconIndex;
-            finishTrayMenu(false);
-            continue;
-        }
+            if (res.kind == TrayJobKind::RightClickMenu) {
+                trayLastPopupHwnd = res.lastPopupHwnd;
+                trayMenuItems = std::move(res.menuItems);
+                trayPendingMenuIndex = res.iconIndex;
+                finishTrayMenu(false);
+                return;
+            }
 
-        if (res.kind == TrayJobKind::ExecuteMenu) {
-            finishTrayMenu(res.executed);
-            continue;
-        }
+            if (res.kind == TrayJobKind::ExecuteMenu) {
+                finishTrayMenu(res.executed);
+                return;
+            }
+        };
+        apply();
     }
 
     bool needDeferredTimer = false;
@@ -4629,90 +4318,15 @@ void Dock::prewarmTrayCaches() {
     if (trayWarmupDone) return;
     trayWarmupDone = true;
     const auto stop = extra.proStop;
-    const HWND notify = hwnd;
-    const HICON vetraIcon = appIcon;
 
-    postBgTask([stop, notify, vetraIcon]() {
+    postBgTask([stop]() {
         ScopedBackgroundPriority bgPriority;
         if (stop && stop->load()) return;
         // Pre-start the serialized TrayWorker on this background pool thread so even the first
         // hidden-tray click never calls CreateThread() on the UI thread.
         ensureTrayWorkerStarted();
 
-        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        const auto regEntries = cachedNotifyIconRegistry(false);
-
-        // Snapshot currently running process stems (~0.4ms) and pre-decode/cache their HD tray icons
-        // so opening Gizli simgeler has zero icon decoding or shell:AppsFolder enumeration latency.
-        std::unordered_set<Text> runningStems;
-        const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
-            PROCESSENTRY32W pe{sizeof(pe)};
-            if (Process32FirstW(snap, &pe)) {
-                do {
-                    runningStems.insert(fileStemLower(pe.szExeFile));
-                } while (Process32NextW(snap, &pe));
-            }
-            CloseHandle(snap);
-        }
-
-        bool needsAppsFolder = false;
-        for (const auto& e : regEntries) {
-            if (stop && stop->load()) break;
-            if (e.exeStemLower.empty() || !runningStems.contains(e.exeStemLower)) continue;
-            if (toLowerText(e.exePath.c_str()).find(L"\\windowsapps\\") != Text::npos)
-                needsAppsFolder = true;
-            const Text cacheKey = !e.tip.empty() ? e.tip : e.exeStemLower;
-            if (!lookupCachedTrayIcon(cacheKey)) {
-                if (auto bmp = resolveCrispTrayIcon(cacheKey, vetraIcon, regEntries, nullptr))
-                    storeCachedTrayIcon(cacheKey, bmp);
-            }
-        }
-        if (needsAppsFolder && (!stop || !stop->load())) {
-            lookupAppsFolderIdByPfn(L"_warmup_");
-        }
-
-        // Passively populate tray icon list without opening any window or changing foreground if Explorer
-        // already has a classic toolbar or an already-realized XAML overflow island.
-        std::vector<TrayItem> passiveItems;
-        if (!stop || !stop->load()) {
-            if (!tryCaptureClassicTray(passiveItems, false)) {
-                if (const HWND cachedOv = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
-                    moveOverflowOffscreen(cachedOv, true);
-                    ComPtr<IUIAutomation> uia = createUiaClient();
-                    if (uia) {
-                        auto buttons = collectOverflowButtonsWithUia(uia.Get(), cachedOv, true);
-                        if (const HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-                            for (auto& pBtn : collectPromotedTaskbarButtonsWithUia(uia.Get(), tb)) {
-                                const Text pLow = toLowerText(pBtn.name.c_str());
-                                const bool dup = std::any_of(buttons.begin(), buttons.end(), [&](const OverflowButton& b) {
-                                    return toLowerText(b.name.c_str()) == pLow;
-                                });
-                                if (!dup) buttons.push_back(std::move(pBtn));
-                            }
-                        }
-                        for (const auto& b : buttons) {
-                            if (stop && stop->load()) break;
-                            auto icon = lookupCachedTrayIcon(b.name);
-                            if (!icon) {
-                                icon = resolveCrispTrayIcon(b.name, vetraIcon, regEntries, nullptr);
-                                storeCachedTrayIcon(b.name, icon);
-                            }
-                            passiveItems.push_back({b.name, std::move(icon), nullptr, 0, 0, b.onTaskbar});
-                        }
-                    }
-                }
-            }
-        }
-
-        if (SUCCEEDED(comHr)) CoUninitialize();
-        if (!passiveItems.empty() && (!stop || !stop->load())) {
-            {
-                std::lock_guard lock(gWarmupTrayMutex);
-                gWarmupTrayItems = std::move(passiveItems);
-            }
-            if (notify) PostMessageW(notify, AsyncWake, 0, 0);
-        }
+        cachedNotifyIconRegistry();
     }, true);
 }
 
@@ -4723,30 +4337,6 @@ void Dock::activateTrayIcon(int index, bool rightClick, POINT screenPt) {
     if (item.name == L"Vetra") {
         open(rightClick ? ContextMenu : Studio);
         return;
-    }
-
-    if (rightClick) {
-        // Elevated SYSTEM-owned / kernel self-protected tray icons (NVIDIA, Monster, Kaspersky)
-        // cannot be cloaked cross-process due to UIPI / self-defense; render instant native menus.
-        std::vector<TrayMenuItem> fastMenu = buildNvidiaTrayMenu(item.name);
-        if (fastMenu.empty() && containsCI(item.name.c_str(), L"monster")) fastMenu = buildMonsterControlMenu();
-        if (fastMenu.empty() && containsCI(item.name.c_str(), L"kaspersky")) fastMenu = buildKasperskyMenu(item.name);
-        if (!fastMenu.empty()) {
-            stopTraySync();
-            trayMenuIconIndex = index;
-            trayMenuPath.clear();
-            trayMenuLoading = trayMenuUnavailable = false;
-            trayMenuItems = std::move(fastMenu);
-            listOffset = 0;
-            if (panel && page == SystemTray) {
-                sheet.resetMotion();
-                menuHoverVisible = false;
-                menuHoverY.initialized = false;
-                triggerSheetContentAnim(16.f, 0.f);
-                positionSheet();
-            }
-            return;
-        }
     }
 
     if (!rightClick && item.targetHwnd && IsWindow(item.targetHwnd)) {
@@ -4772,16 +4362,12 @@ void Dock::startTrayIconAction(int index, TrayAction action, POINT screenPt) {
     if (clickPt.x == 0 && clickPt.y == 0) GetCursorPos(&clickPt);
 
     trayAction = action;
-    trayActionIndex = index;
-    trayActionName = item.name;
     trayActionPoint = clickPt;
-    trayRightClickStartedAt = GetTickCount64();
 
     if (action == TrayAction::RightClickMenu) {
         trayPendingMenuIndex = index;
         trayMenuPath.clear();
         trayMenuLoading = false;
-        trayMenuUnavailable = false;
         trayMenuItems.clear();
         trayLastPopupHwnd = nullptr;
         listOffset = 0;
@@ -4815,6 +4401,10 @@ void Dock::startTrayIconAction(int index, TrayAction action, POINT screenPt) {
 
 void Dock::executeTrayMenuItem(const TrayMenuItem& item) {
     if (item.disabled || trayBusy() || trayMenuIconIndex < 0 || trayMenuIconIndex >= static_cast<int>(trayIcons.size())) return;
+    if (item.showWindowsTray) {
+        showWindowsTrayMenu(trayIcons[trayMenuIconIndex]);
+        return;
+    }
     if (!item.launchTarget.empty()) {
         auto target = item.launchTarget;
         close();
@@ -4864,21 +4454,21 @@ void Dock::finishTrayMenu(bool executed) {
     if (capture) {
         if (resolvedIdx >= 0 && resolvedIdx < static_cast<int>(trayIcons.size()))
             trayMenuIconIndex = resolvedIdx;
-        if (trayMenuItems.empty()) {
-            trayMenuItems = buildFallbackTrayMenu(trayActionName);
+        if (trayMenuItems.empty() || trayMenuItems.back().showWindowsTray) {
             if (trayMenuItems.empty()) {
-                trayMenuUnavailable = true;
-                TrayMenuItem openItem{};
-                openItem.label = L"Uygulamayı aç";
-                openItem.rawMenuIndex = -1;
-                trayMenuItems.push_back(std::move(openItem));
+                TrayMenuItem windowsItem{};
+                windowsItem.label = L"Windows menüsünü aç";
+                windowsItem.showWindowsTray = true;
+                trayMenuItems.push_back(std::move(windowsItem));
             }
+            TrayMenuItem openItem{};
+            openItem.label = L"Uygulamayı aç";
+            trayMenuItems.push_back(std::move(openItem));
         }
     }
     trayMenuLoading = false;
     trayAction = TrayAction::None;
     trayPendingMenuIndex = -1;
-    trayRightClickStartedAt = 0;
 
     if (panel && !sheetClosing) {
         const LONG_PTR ex = GetWindowLongPtrW(panel, GWL_EXSTYLE);
@@ -4891,10 +4481,6 @@ void Dock::finishTrayMenu(bool executed) {
         trayMenuPath.clear();
         trayMenuItems.clear();
         trayLastPopupHwnd = nullptr;
-        {
-            std::lock_guard lock(gWarmupTrayMutex);
-            gWarmupTrayItems.reset();
-        }
         close();
         return;
     }
@@ -4919,7 +4505,7 @@ void Dock::backTrayMenu() {
     } else {
         trayMenuIconIndex = -1;
         trayPendingMenuIndex = -1;
-        trayMenuLoading = trayMenuUnavailable = false;
+        trayMenuLoading = false;
         trayMenuItems.clear();
         trayLastPopupHwnd = nullptr;
     }
@@ -4943,8 +4529,29 @@ void Dock::updateTraySync() {
     }
 }
 
-bool Dock::invokeSystemTray() {
-    const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (!taskbar) return false;
-    return invokeTrayOverflow(taskbar, true);
+void Dock::showWindowsTrayMenu(const TrayItem& item) {
+    nativeTrayItem = item;
+    requestNativeFlyout(NativeFlyout::Tray);
+}
+
+void Dock::openWindowsTrayMenu() {
+    TrayJob job{};
+    job.kind = TrayJobKind::ShowWindowsTray;
+    job.generation = ++trayActionGen;
+    job.notifyHwnd = hwnd;
+    job.item = std::move(nativeTrayItem);
+    enqueueTrayWorkerJob(std::move(job));
+}
+
+bool Dock::isWindowsTrayMenuOpen() const {
+    if (HWND overflow = findVisibleOverflow()) {
+        RECT rect{};
+        if (GetWindowRect(overflow, &rect) && isOnAnyMonitor(rect)) return true;
+    }
+    if (isTrayShellWindow(GetForegroundWindow())) return true;
+    POINT cursor{};
+    if (GetCursorPos(&cursor) && isTrayShellWindow(GetAncestor(WindowFromPoint(cursor), GA_ROOT))) return true;
+    GUITHREADINFO info{sizeof(info)};
+    return GetGUIThreadInfo(0, &info) &&
+        (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE));
 }

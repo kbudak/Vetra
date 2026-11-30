@@ -53,15 +53,16 @@ struct TrayItem {
     UINT uid = 0;
     UINT callbackMsg = 0;
     bool onTaskbar = false;
+    Text identity;
 };
 std::unique_ptr<Gdiplus::Bitmap> normalizeAppIcon(Gdiplus::Bitmap& src);
 std::unique_ptr<Gdiplus::Bitmap> highResIconForPath(const wchar_t* path);
-std::shared_ptr<Gdiplus::Bitmap> resolveTrayIconBitmap(const Text& name, HICON vetraIcon = nullptr);
 
 struct TrayMenuItem {
     Text label;
     Text rawName;
     Text launchTarget;
+    bool showWindowsTray = false;
     UINT cmdId = 0;
     int rawMenuIndex = -1;
     std::vector<int> parentPath;
@@ -241,6 +242,7 @@ struct AnalyticsLive {
 };
 struct ProLocalSnapshot {
     int cpuTempC = -1;
+    time_t claudeActivityAt = 0;
     std::array<AiPlanLive, AiPlanCount> ai;
 };
 struct ProWebSnapshot {
@@ -382,6 +384,8 @@ struct ExtraWidgets {
     AiPlanLive antigravityLive;
     ULONGLONG antigravityAt = 0;
     ULONGLONG proLocalAt = 0, proWebAt = 0, claudeLiveAt = 0, codexLiveAt = 0;
+    time_t claudeActivityAt = 0;
+    ULONGLONG claudeActiveUntil = 0;
     std::shared_ptr<std::atomic<bool>> proStop = std::make_shared<std::atomic<bool>>(false);
     ULONGLONG elapsed(ULONGLONG stamp) const { return watchAccum + (watchStart ? stamp - watchStart : 0); }
 };

@@ -13,15 +13,19 @@ $vcvars = Join-Path $visualStudio 'VC\Auxiliary\Build\vcvars64.bat'
 $buildDir = Join-Path $source 'build'
 New-Item -Type Directory -Force -Path $buildDir | Out-Null
 
-# Safely stop only the main Vetra process and wait for its --restore-taskbar watchdog to finish restoring the taskbar cleanly
-$running = Get-CimInstance Win32_Process -Filter "Name='Vetra.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { -not $_.CommandLine -or $_.CommandLine -notlike '*--restore-taskbar*' }
-if ($running) {
-    foreach ($proc in $running) {
+# The watchdog must finish restoring Explorer before replacing or relaunching Vetra.
+$running = @(Get-CimInstance Win32_Process -Filter "Name='Vetra.exe'")
+foreach ($proc in $running) {
+    if ($proc.CommandLine -and $proc.CommandLine -notlike '*--restore-taskbar*') {
         Stop-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
     }
-    for ($i = 0; $i -lt 30; $i++) {
-        if (-not (Get-Process -Name Vetra -ErrorAction SilentlyContinue)) { break }
+}
+if ($running) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    while (Get-Process -Name Vetra -ErrorAction SilentlyContinue) {
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw 'Vetra or its taskbar restoration watchdog is still running.'
+        }
         Start-Sleep -Milliseconds 100
     }
 }

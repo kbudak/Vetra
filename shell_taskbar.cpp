@@ -253,7 +253,6 @@ bool ShellTaskbar::start(bool deferAutohide) {
     CloseHandle(parent);
     if (!guarded && cancelWatchdog) { CloseHandle(cancelWatchdog); cancelWatchdog = nullptr; }
     if (guarded) {
-        autohideApplied = false;
         EnumWindows(hideBar, GetCurrentProcessId());
         if (!deferAutohide) applyAutohide();
     }
@@ -262,7 +261,6 @@ bool ShellTaskbar::start(bool deferAutohide) {
 
 void ShellTaskbar::applyAutohide() {
     if (!guarded) return;
-    autohideApplied = true;
     // SW_HIDE by itself leaves Explorer's maximized-window inset intact.
     setTaskbarState(originalState | ABS_AUTOHIDE);
     EnumWindows(hideBar, GetCurrentProcessId());
@@ -282,7 +280,6 @@ void ShellTaskbar::hide(bool force) const {
         }
         if (!anyVisible) return;
     }
-    if (autohideApplied) setTaskbarState(originalState | ABS_AUTOHIDE);
     EnumWindows(hideBar, GetCurrentProcessId());
 }
 
@@ -297,14 +294,8 @@ void ShellTaskbar::revealPrimary(bool silent) const {
 }
 
 void ShellTaskbar::restore() {
-    if (cancelWatchdog) {
-        SetEvent(cancelWatchdog);
-        CloseHandle(cancelWatchdog);
-        cancelWatchdog = nullptr;
-    }
     if (!guarded) return;
     guarded = false;
-    autohideApplied = false;
     const HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
     const HANDLE marker = primary ? GetPropW(primary, Property) : nullptr;
     const HANDLE selfMarker = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentProcessId()));
@@ -315,6 +306,11 @@ void ShellTaskbar::restore() {
         setTaskbarState(originalState, true);
         EnumWindows(restoreBar, 0);
         SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+    }
+    if (cancelWatchdog) {
+        SetEvent(cancelWatchdog);
+        CloseHandle(cancelWatchdog);
+        cancelWatchdog = nullptr;
     }
 }
 

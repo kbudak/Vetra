@@ -541,10 +541,6 @@ void Dock::systemTray(Palette p) {
             d.popMotion(motion);
             return;
         }
-        if (trayMenuUnavailable) {
-            d.text(L"Menü seçenekleri okunamadı.", box(20, y, sheet.w - 40.f, 20.f), Caption, tint(p.muted));
-            y += 24.f;
-        }
         const auto& menu = currentTrayMenu();
         const int itemCount = static_cast<int>(menu.size());
         const float maxY = sheet.h - 12.f;

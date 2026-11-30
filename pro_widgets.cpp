@@ -196,8 +196,9 @@ bool writeCred(const wchar_t* target, const Text& val) {
 }
 
 Text httpGetEx(const wchar_t* domain, const Text& path, const Text& extraHeaders = {}, size_t maxBytes = 512 * 1024,
-               const wchar_t* userAgent = L"Vetra/1.2", DWORD* outStatus = nullptr) {
+               const wchar_t* userAgent = L"Vetra/1.2", DWORD* outStatus = nullptr, DWORD* outRetryAfterSec = nullptr) {
     if (outStatus) *outStatus = 0;
+    if (outRetryAfterSec) *outRetryAfterSec = 0;
     struct H { HINTERNET h{}; ~H() { if (h) WinHttpCloseHandle(h); } operator HINTERNET() const { return h; } };
     H session{WinHttpOpen(userAgent ? userAgent : L"Vetra/1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0)};
     if (!session) return {};
@@ -218,6 +219,12 @@ Text httpGetEx(const wchar_t* domain, const Text& path, const Text& extraHeaders
     if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, nullptr))
         return {};
     if (outStatus) *outStatus = status;
+    if (status == 429 && outRetryAfterSec) {
+        DWORD retrySec = 0, rsz = sizeof(retrySec);
+        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &retrySec, &rsz, nullptr)) {
+            *outRetryAfterSec = retrySec;
+        }
+    }
     if (status != 200) return {};
     std::string out;
     char buf[4096];
@@ -936,7 +943,10 @@ void readLocalClaudeDesktop(AiPlanLive& out) {
                             winStart = prev.t;
                             curFh = prev.fh;
                         }
-                        parsed.r1At = std::min(winStart + 5 * 3600, sampleT + 5 * 3600);
+                        const time_t inferred = winStart + 5 * 3600;
+                        if (inferred > sampleT) {
+                            parsed.r1At = std::min(inferred, sampleT + 5 * 3600);
+                        }
                     }
                     if (parsed.r2At <= 0 && last.sd > 0.0 && sampleT > 0) {
                         time_t winStart = sampleT;
@@ -953,7 +963,7 @@ void readLocalClaudeDesktop(AiPlanLive& out) {
                             winStart = prev.t;
                             curSd = prev.sd;
                         }
-                        if (sawTransition) {
+                        if (sawTransition && winStart + 7 * 86400 > sampleT) {
                             parsed.r2At = std::min(winStart + 7 * 86400, sampleT + 7 * 86400);
                         }
                     }
@@ -983,11 +993,14 @@ void readLocalClaudeDesktop(AiPlanLive& out) {
     }
 }
 
-// ---------- 3B. Live Claude Code OAuth usage API (api.anthropic.com/api/oauth/usage, polite rate-limit handling) ----------
+// ---------- 3B. Live Claude Code OAuth usage API + official CLI renewal & activity detector ----------
+enum class ClaudeTokenState { Missing, Expired, Valid };
+
 bool parseClaudeOAuthWindow(const JsonObject& root, const wchar_t* key, int& pctLeft, time_t& resetsAt, int winMins) {
     JsonObject w{nullptr};
     if (!getJsonObject(root, key, w)) return false;
-    const double used = getJsonNum(w, L"utilization", -1.0);
+    double used = getJsonNum(w, L"utilization", -1.0);
+    if (used < 0.0) used = getJsonNum(w, L"percent", -1.0);
     if (used < 0.0 || !std::isfinite(used)) return false;
     pctLeft = std::clamp(100 - static_cast<int>(std::lround(used)), 0, 100);
     resetsAt = parseJsonTime(w, L"resets_at");
@@ -1000,49 +1013,385 @@ bool parseClaudeOAuthWindow(const JsonObject& root, const wchar_t* key, int& pct
     return true;
 }
 
-bool extractClaudeOAuthTokenFromJson(const std::string& raw, Text& outToken) {
-    if (raw.empty() || raw.size() > 256 * 1024) return false;
+bool parseClaudeOAuthUsageJson(const Text& body, AiPlanLive& out) {
+    JsonObject resp{nullptr};
+    if (!JsonObject::TryParse(body, resp)) return false;
+    bool got1 = parseClaudeOAuthWindow(resp, L"five_hour", out.p1, out.r1At, 300);
+    bool got2 = parseClaudeOAuthWindow(resp, L"seven_day", out.p2, out.r2At, 10080);
+
+    // Also inspect the limits[] array if either primary window was null/omitted
+    if ((!got1 || !got2) && resp.HasKey(L"limits")) {
+        const auto limVal = resp.Lookup(L"limits");
+        if (limVal && limVal.ValueType() == JsonValueType::Array) {
+            const time_t nowT = std::time(nullptr);
+            for (const auto& entry : limVal.GetArray()) {
+                if (!entry || entry.ValueType() != JsonValueType::Object) continue;
+                const auto obj = entry.GetObject();
+                const Text kind = getJsonStr(obj, L"kind");
+                const Text group = getJsonStr(obj, L"group");
+                double used = getJsonNum(obj, L"percent", -1.0);
+                if (used < 0.0) used = getJsonNum(obj, L"utilization", -1.0);
+                if (used < 0.0 || !std::isfinite(used)) continue;
+                int left = std::clamp(100 - static_cast<int>(std::lround(used)), 0, 100);
+                time_t resetAt = parseJsonTime(obj, L"resets_at");
+                if (resetAt > 0 && resetAt <= nowT) { left = 100; resetAt = 0; }
+                if (!got1 && (kind == L"session" || group == L"session")) {
+                    out.p1 = left; out.r1At = resetAt; got1 = true;
+                } else if (!got2 && (kind == L"weekly_all" || (group == L"weekly" && kind != L"weekly_opus" && kind != L"weekly_sonnet"))) {
+                    out.p2 = left; out.r2At = resetAt; got2 = true;
+                }
+            }
+        }
+    }
+
+    if (!got1 && !got2) return false;
+    out.r1WinMins = 300;
+    out.r2WinMins = 10080;
+    out.ready = true;
+    out.hasLimits = true;
+    out.fromLiveApi = true;
+    out.sourceLabel = L"Claude canlı (OAuth)";
+    out.updatedAt = std::time(nullptr);
+    return true;
+}
+
+ClaudeTokenState extractClaudeOAuthTokenFromJson(const std::string& raw, Text& outToken, bool& hasRefresh) {
+    hasRefresh = false;
+    if (raw.empty() || raw.size() > 256 * 1024) return ClaudeTokenState::Missing;
     JsonObject root{nullptr}, oauth{nullptr};
-    if (!JsonObject::TryParse(utf16(raw), root)) return false;
+    if (!JsonObject::TryParse(utf16(raw), root)) return ClaudeTokenState::Missing;
     if (!getJsonObject(root, L"claudeAiOauth", oauth) && !getJsonObject(root, L"claudeAi", oauth)) {
         oauth = root;
     }
+    Text refresh = getJsonStr(oauth, L"refreshToken");
+    if (!refresh.empty()) {
+        const time_t refreshExp = parseJsonTime(oauth, L"refreshTokenExpiresAt");
+        const time_t nowT = std::time(nullptr);
+        hasRefresh = (refreshExp <= 0 || refreshExp > nowT + 30);
+        SecureZeroMemory(refresh.data(), refresh.size() * sizeof(wchar_t));
+    }
     Text token = getJsonStr(oauth, L"accessToken");
-    if (token.empty()) return false;
+    if (token.empty()) return hasRefresh ? ClaudeTokenState::Expired : ClaudeTokenState::Missing;
     const time_t expiresAt = parseJsonTime(oauth, L"expiresAt");
     const time_t nowT = std::time(nullptr);
     if (expiresAt > 0 && expiresAt <= nowT + 30) {
         SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
-        return false;
+        return ClaudeTokenState::Expired;
     }
     outToken = std::move(token);
-    return true;
+    return ClaudeTokenState::Valid;
 }
 
-bool readClaudeOAuthTokenFromCredMan(Text& outToken) {
+ClaudeTokenState readClaudeOAuthTokenFromCredMan(Text& outToken, bool& hasRefresh) {
+    hasRefresh = false;
     DWORD count = 0;
     PCREDENTIALW* creds = nullptr;
-    if (!CredEnumerateW(L"Claude Code-credentials*", 0, &count, &creds) || !creds) return false;
-    bool found = false;
-    for (DWORD i = 0; i < count && !found; ++i) {
+    if (!CredEnumerateW(L"Claude Code-credentials*", 0, &count, &creds) || !creds) return ClaudeTokenState::Missing;
+    ClaudeTokenState best = ClaudeTokenState::Missing;
+    for (DWORD i = 0; i < count; ++i) {
         const auto* c = creds[i];
         if (!c || !c->CredentialBlob || c->CredentialBlobSize == 0 || c->CredentialBlobSize > 256 * 1024) continue;
         std::string raw(reinterpret_cast<const char*>(c->CredentialBlob), c->CredentialBlobSize);
-        if (extractClaudeOAuthTokenFromJson(raw, outToken)) {
-            found = true;
-        }
+        bool ref = false;
+        const ClaudeTokenState st = extractClaudeOAuthTokenFromJson(raw, outToken, ref);
         SecureZeroMemory(raw.data(), raw.size());
+        if (ref) hasRefresh = true;
+        if (st == ClaudeTokenState::Valid) { best = ClaudeTokenState::Valid; break; }
+        if (st == ClaudeTokenState::Expired) best = ClaudeTokenState::Expired;
     }
     CredFree(creds);
-    return found;
+    return best;
+}
+
+ClaudeTokenState readClaudeOAuthToken(Text& outToken, bool& hasRefresh, bool& hasFile, fs::file_time_type& outMtime) {
+    outToken.clear();
+    hasRefresh = false;
+    hasFile = false;
+    ClaudeTokenState state = ClaudeTokenState::Missing;
+    const Text home = userProfileDir();
+    if (!home.empty()) {
+        const fs::path credPath = fs::path(home) / L".claude" / L".credentials.json";
+        std::error_code ec;
+        if (fs::is_regular_file(credPath, ec) && !ec) {
+            const auto mt = fs::last_write_time(credPath, ec);
+            if (!ec) {
+                hasFile = true;
+                outMtime = mt;
+                std::ifstream f(credPath, std::ios::binary);
+                if (f) {
+                    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    state = extractClaudeOAuthTokenFromJson(raw, outToken, hasRefresh);
+                    if (!raw.empty()) SecureZeroMemory(raw.data(), raw.size());
+                }
+            }
+        }
+    }
+    if (state != ClaudeTokenState::Valid) {
+        bool cmRef = false;
+        const ClaudeTokenState cmState = readClaudeOAuthTokenFromCredMan(outToken, cmRef);
+        if (cmRef) hasRefresh = true;
+        if (cmState == ClaudeTokenState::Valid) return ClaudeTokenState::Valid;
+        if (cmState == ClaudeTokenState::Expired) state = ClaudeTokenState::Expired;
+    }
+    if (state != ClaudeTokenState::Valid) {
+        Text envTok = envDir(L"CLAUDE_CODE_OAUTH_TOKEN");
+        if (!envTok.empty()) {
+            outToken = std::move(envTok);
+            return ClaudeTokenState::Valid;
+        }
+    }
+    return state;
+}
+
+Text findClaudeCliCmd() {
+    static std::mutex cacheMu;
+    static Text cachedCmd;
+    static ULONGLONG cachedAt = 0;
+    const ULONGLONG nowTick = GetTickCount64();
+    {
+        std::lock_guard lock(cacheMu);
+        if (cachedAt && nowTick - cachedAt < 300000ULL) return cachedCmd;
+    }
+    Text result;
+    std::error_code ec;
+    // 1. Prefer newest native claude.exe bundled with Claude Desktop (%LOCALAPPDATA%\Claude-Data\*\claude-code\*\*\claude.exe)
+    const Text local = envDir(L"LOCALAPPDATA");
+    if (!local.empty()) {
+        fs::path bestExe;
+        fs::file_time_type bestMt{};
+        const fs::path claudeData = fs::path(local) / L"Claude-Data";
+        if (fs::is_directory(claudeData, ec) && !ec) {
+            for (auto pit = fs::directory_iterator(claudeData, fs::directory_options::skip_permission_denied, ec);
+                 !ec && pit != fs::directory_iterator(); pit.increment(ec)) {
+                std::error_code iec;
+                if (!pit->is_directory(iec) || iec) continue;
+                const fs::path ccDir = pit->path() / L"claude-code";
+                if (!fs::is_directory(ccDir, iec) || iec) continue;
+                for (auto vit = fs::recursive_directory_iterator(ccDir, fs::directory_options::skip_permission_denied, iec);
+                     !iec && vit != fs::recursive_directory_iterator(); vit.increment(iec)) {
+                    std::error_code fec;
+                    if (!vit->is_regular_file(fec) || fec) continue;
+                    if (_wcsicmp(vit->path().filename().c_str(), L"claude.exe") != 0) continue;
+                    const auto mt = vit->last_write_time(fec);
+                    if (fec) continue;
+                    if (bestExe.empty() || mt > bestMt) {
+                        bestExe = vit->path();
+                        bestMt = mt;
+                    }
+                }
+            }
+        }
+        if (!bestExe.empty()) result = L"\"" + bestExe.wstring() + L"\" -p /usage";
+    }
+    // 2. Standalone native claude.exe in ~/.local/bin or PATH
+    if (result.empty()) {
+        const Text home = userProfileDir();
+        if (!home.empty()) {
+            const fs::path localBin = fs::path(home) / L".local" / L"bin" / L"claude.exe";
+            if (fs::is_regular_file(localBin, ec) && !ec) result = L"\"" + localBin.wstring() + L"\" -p /usage";
+        }
+    }
+    wchar_t found[MAX_PATH]{};
+    if (result.empty() && SearchPathW(nullptr, L"claude.exe", nullptr, ARRAYSIZE(found), found, nullptr))
+        result = L"\"" + Text(found) + L"\" -p /usage";
+    // 3. npm global claude.cmd fallback
+    if (result.empty()) {
+        const Text appData = envDir(L"APPDATA");
+        if (!appData.empty()) {
+            const fs::path npmCmd = fs::path(appData) / L"npm" / L"claude.cmd";
+            if (fs::is_regular_file(npmCmd, ec) && !ec) result = L"cmd.exe /c \"\"" + npmCmd.wstring() + L"\" -p /usage\"";
+        }
+    }
+    if (result.empty() && SearchPathW(nullptr, L"claude.cmd", nullptr, ARRAYSIZE(found), found, nullptr))
+        result = L"cmd.exe /c \"\"" + Text(found) + L"\" -p /usage\"";
+    {
+        std::lock_guard lock(cacheMu);
+        cachedCmd = result;
+        cachedAt = nowTick;
+    }
+    return result;
+}
+
+bool parseClaudeCliUsageText(const std::string& raw, AiPlanLive& out) {
+    if (raw.empty()) return false;
+    bool got1 = false, got2 = false;
+    auto parsePctAfter = [](const std::string& line, int& pctLeft) -> bool {
+        const size_t pctPos = line.find('%');
+        if (pctPos == std::string::npos || pctPos == 0) return false;
+        size_t start = pctPos;
+        while (start > 0 && ((line[start - 1] >= '0' && line[start - 1] <= '9') || line[start - 1] == '.')) --start;
+        if (start == pctPos) return false;
+        try {
+            const double used = std::stod(line.substr(start, pctPos - start));
+            if (!std::isfinite(used) || used < 0.0 || used > 100.0) return false;
+            pctLeft = std::clamp(100 - static_cast<int>(std::lround(used)), 0, 100);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+    std::istringstream iss(raw);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string low = line;
+        for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (!got1 && (low.find("current session") != std::string::npos || low.find("5-hour") != std::string::npos)) {
+            got1 = parsePctAfter(line, out.p1);
+        } else if (!got2 && (low.find("current week") != std::string::npos || low.find("7-day") != std::string::npos)) {
+            got2 = parsePctAfter(line, out.p2);
+        }
+    }
+    if (!got1 && !got2) return false;
+    out.r1WinMins = 300;
+    out.r2WinMins = 10080;
+    out.ready = true;
+    out.hasLimits = true;
+    out.fromLiveApi = true;
+    out.sourceLabel = L"Claude canlı (CLI)";
+    out.updatedAt = std::time(nullptr);
+    return true;
+}
+
+// Runs the official Claude Code binary (`claude -p /usage`) with NUL stdin so it cleanly refreshes
+// `~/.claude/.credentials.json` via its own auth stack and returns current 5h/weekly usage text.
+bool runClaudeCliUsage(std::shared_ptr<std::atomic<bool>> stop, AiPlanLive& outCli) {
+    Text cmd = findClaudeCliCmd();
+    if (cmd.empty()) return false;
+
+    struct Guard {
+        HANDLE outRd{}, outWr{}, nul{};
+        PROCESS_INFORMATION pi{};
+        ~Guard() {
+            if (outRd) CloseHandle(outRd);
+            if (outWr) CloseHandle(outWr);
+            if (nul) CloseHandle(nul);
+            if (pi.hProcess) {
+                if (WaitForSingleObject(pi.hProcess, 350) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 0);
+                CloseHandle(pi.hProcess);
+            }
+            if (pi.hThread) CloseHandle(pi.hThread);
+        }
+    } g;
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    if (!CreatePipe(&g.outRd, &g.outWr, &sa, 0)) return false;
+    SetHandleInformation(g.outRd, HANDLE_FLAG_INHERIT, 0);
+    g.nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (g.nul == INVALID_HANDLE_VALUE) { g.nul = nullptr; return false; }
+
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = g.nul;
+    si.hStdOutput = g.outWr;
+    si.hStdError = g.nul;
+
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &g.pi))
+        return false;
+    CloseHandle(g.outWr); g.outWr = nullptr;
+    CloseHandle(g.nul); g.nul = nullptr;
+
+    std::string response;
+    const ULONGLONG deadline = GetTickCount64() + 14000;
+    while (GetTickCount64() < deadline && (!stop || !stop->load())) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(g.outRd, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) {
+            if (WaitForSingleObject(g.pi.hProcess, 25) == WAIT_OBJECT_0) {
+                if (PeekNamedPipe(g.outRd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) continue;
+                DWORD code = 1;
+                if (GetExitCodeProcess(g.pi.hProcess, &code) && code == 0) {
+                    parseClaudeCliUsageText(response, outCli);
+                    return true;
+                }
+                return false;
+            }
+            continue;
+        }
+        char tmp[4096];
+        DWORD rd = 0;
+        if (!ReadFile(g.outRd, tmp, std::min<DWORD>(avail, sizeof(tmp)), &rd, nullptr) || rd == 0 ||
+            response.size() + rd > 128 * 1024) break;
+        response.append(tmp, rd);
+    }
+    return false;
+}
+
+// Fast (<1 ms) detector for recent Claude Desktop / Claude Code turn activity so Vetra refreshes
+// live OAuth limits within seconds of actual usage without spamming Anthropic when idle.
+time_t latestClaudeActivityEpoch() {
+    fs::file_time_type newest{};
+    bool hasAny = false;
+    auto consider = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!fs::is_regular_file(p, ec) || ec) return;
+        const auto mt = fs::last_write_time(p, ec);
+        if (ec) return;
+        if (!hasAny || mt > newest) { newest = mt; hasAny = true; }
+    };
+
+    const Text local = envDir(L"LOCALAPPDATA");
+    if (!local.empty()) {
+        std::error_code ec;
+        const fs::path claudeData = fs::path(local) / L"Claude-Data";
+        if (fs::is_directory(claudeData, ec) && !ec) {
+            for (auto pit = fs::directory_iterator(claudeData, fs::directory_options::skip_permission_denied, ec);
+                 !ec && pit != fs::directory_iterator(); pit.increment(ec)) {
+                std::error_code iec;
+                if (!pit->is_directory(iec) || iec) continue;
+                consider(pit->path() / L"plan-usage-history.json");
+                const fs::path sessRoot = pit->path() / L"claude-code-sessions";
+                if (fs::is_directory(sessRoot, iec) && !iec) {
+                    int checked = 0;
+                    for (auto sit = fs::recursive_directory_iterator(sessRoot, fs::directory_options::skip_permission_denied, iec);
+                         !iec && sit != fs::recursive_directory_iterator() && checked < 48; sit.increment(iec)) {
+                        if (sit.depth() > 3) { sit.disable_recursion_pending(); continue; }
+                        std::error_code fec;
+                        if (!sit->is_regular_file(fec) || fec) continue;
+                        if (sit->path().extension() != L".json") continue;
+                        ++checked;
+                        const auto mt = sit->last_write_time(fec);
+                        if (!fec && (!hasAny || mt > newest)) { newest = mt; hasAny = true; }
+                    }
+                }
+            }
+        }
+    }
+
+    const Text home = userProfileDir();
+    if (!home.empty()) {
+        std::error_code ec;
+        const fs::path projRoot = fs::path(home) / L".claude" / L"projects";
+        if (fs::is_directory(projRoot, ec) && !ec) {
+            int dirsChecked = 0;
+            for (auto dit = fs::directory_iterator(projRoot, fs::directory_options::skip_permission_denied, ec);
+                 !ec && dit != fs::directory_iterator() && dirsChecked < 32; dit.increment(ec)) {
+                std::error_code dec;
+                if (!dit->is_directory(dec) || dec) continue;
+                ++dirsChecked;
+                int filesChecked = 0;
+                for (auto fit = fs::directory_iterator(dit->path(), fs::directory_options::skip_permission_denied, dec);
+                     !dec && fit != fs::directory_iterator() && filesChecked < 24; fit.increment(dec)) {
+                    std::error_code fec;
+                    if (!fit->is_regular_file(fec) || fec) continue;
+                    if (fit->path().extension() != L".jsonl") continue;
+                    ++filesChecked;
+                    const auto mt = fit->last_write_time(fec);
+                    if (!fec && (!hasAny || mt > newest)) { newest = mt; hasAny = true; }
+                }
+            }
+        }
+    }
+    return hasAny ? fileTimeToEpoch(newest) : 0;
 }
 
 AiPlanLive fetchClaudeOAuthUsage(std::shared_ptr<std::atomic<bool>> stop, bool force = false) {
     static std::mutex apiMu;
     static ULONGLONG cooldownUntil = 0;
     static ULONGLONG rateLimitUntil = 0;
-    static bool hasRejectedMtime = false;
-    static fs::file_time_type rejectedMtime{};
+    static ULONGLONG lastCliRenewAt = 0;
+    static ULONGLONG authFailUntil = 0;
+    static bool hasAuthFailMtime = false;
+    static fs::file_time_type authFailMtime{};
 
     AiPlanLive out;
     if (stop && stop->load()) return out;
@@ -1050,88 +1399,105 @@ AiPlanLive fetchClaudeOAuthUsage(std::shared_ptr<std::atomic<bool>> stop, bool f
     const ULONGLONG nowTick = GetTickCount64();
     {
         std::lock_guard lock(apiMu);
-        if (rateLimitUntil && nowTick < rateLimitUntil) return out;
+        if (!force && rateLimitUntil && nowTick < rateLimitUntil) return out;
+        if (force && cooldownUntil && nowTick + 12000ULL < cooldownUntil) return out; // 3s double-click guard
         if (!force && cooldownUntil && nowTick < cooldownUntil) return out;
     }
 
     Text token;
+    bool hasRefresh = false;
     bool hasFile = false;
     fs::file_time_type mtime{};
-    const Text home = userProfileDir();
-    if (!home.empty()) {
-        const fs::path credPath = fs::path(home) / L".claude" / L".credentials.json";
-        std::error_code ec;
-        if (fs::is_regular_file(credPath, ec) && !ec) {
-            mtime = fs::last_write_time(credPath, ec);
-            if (!ec) {
-                hasFile = true;
-                bool skipFile = false;
-                {
-                    std::lock_guard lock(apiMu);
-                    skipFile = !force && hasRejectedMtime && rejectedMtime == mtime;
-                }
-                if (!skipFile) {
-                    std::ifstream f(credPath, std::ios::binary);
-                    if (f) {
-                        std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                        extractClaudeOAuthTokenFromJson(raw, token);
-                        if (!raw.empty()) SecureZeroMemory(raw.data(), raw.size());
-                    }
-                }
-            }
+    ClaudeTokenState tokState = readClaudeOAuthToken(token, hasRefresh, hasFile, mtime);
+
+    auto canRunCliRenew = [&](ULONGLONG minSpacingMs) {
+        std::lock_guard lock(apiMu);
+        return !lastCliRenewAt || (GetTickCount64() - lastCliRenewAt >= minSpacingMs);
+    };
+    auto noteCliRenew = [&]() {
+        std::lock_guard lock(apiMu);
+        lastCliRenewAt = GetTickCount64();
+    };
+
+    AiPlanLive cliFallback;
+    // If accessToken expired (common when working in Claude Desktop, which doesn't touch ~/.claude/.credentials.json),
+    // ask the official Claude Code CLI (`claude -p /usage`) to refresh the token cleanly.
+    if (tokState == ClaudeTokenState::Expired && hasRefresh && canRunCliRenew(force ? 30000ULL : 300000ULL)) {
+        noteCliRenew();
+        if (runClaudeCliUsage(stop, cliFallback)) {
+            tokState = readClaudeOAuthToken(token, hasRefresh, hasFile, mtime);
         }
     }
-    if (token.empty()) {
-        readClaudeOAuthTokenFromCredMan(token);
-    }
-    auto markRejected = [&]() {
-        if (!hasFile) return;
-        std::lock_guard lock(apiMu);
-        hasRejectedMtime = true;
-        rejectedMtime = mtime;
-    };
-    if (token.empty()) {
-        markRejected();
+
+    if (tokState != ClaudeTokenState::Valid || token.empty()) {
+        if (cliFallback.ready) return cliFallback;
         return out;
     }
 
     {
         std::lock_guard lock(apiMu);
+        if (!force && authFailUntil && nowTick < authFailUntil &&
+            (!hasFile || (hasAuthFailMtime && authFailMtime == mtime))) {
+            SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
+            return out;
+        }
         cooldownUntil = nowTick + 15000ULL; // minimum 15s spacing for background polls
     }
 
-    Text hdrs = L"Authorization: Bearer " + token + L"\r\nanthropic-beta: oauth-2025-04-20\r\n";
+    auto callUsageApi = [&](Text& tok, DWORD& outStatus, DWORD& outRetrySec) -> Text {
+        Text hdrs = L"Authorization: Bearer " + tok + L"\r\nanthropic-beta: oauth-2025-04-20\r\n";
+        const Text body = httpGetEx(L"api.anthropic.com", L"/api/oauth/usage", hdrs, 128 * 1024,
+            L"claude-code/2.1.332", &outStatus, &outRetrySec);
+        SecureZeroMemory(hdrs.data(), hdrs.size() * sizeof(wchar_t));
+        return body;
+    };
+
+    DWORD status = 0, retryAfterSec = 0;
+    Text body = callUsageApi(token, status, retryAfterSec);
     SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
 
-    DWORD status = 0;
-    const Text body = httpGetEx(L"api.anthropic.com", L"/api/oauth/usage", hdrs, 128 * 1024, L"claude-code/2.1.332", &status);
-    SecureZeroMemory(hdrs.data(), hdrs.size() * sizeof(wchar_t));
+    // If the token was rejected with 401/403, try one official CLI renewal and retry the usage API once.
+    if ((status == 401 || status == 403) && hasRefresh && canRunCliRenew(force ? 30000ULL : 300000ULL)) {
+        noteCliRenew();
+        if (runClaudeCliUsage(stop, cliFallback)) {
+            tokState = readClaudeOAuthToken(token, hasRefresh, hasFile, mtime);
+            if (tokState == ClaudeTokenState::Valid && !token.empty()) {
+                status = 0; retryAfterSec = 0;
+                body = callUsageApi(token, status, retryAfterSec);
+                SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
+            }
+        }
+    }
 
     if (status == 429) {
-        std::lock_guard lock(apiMu);
-        rateLimitUntil = GetTickCount64() + 600000ULL; // 10 min backoff on rate limit
-        return out;
+        const ULONGLONG backoffSec = retryAfterSec > 0 ? std::clamp<ULONGLONG>(retryAfterSec, 30ULL, 300ULL) : 90ULL;
+        {
+            std::lock_guard lock(apiMu);
+            rateLimitUntil = GetTickCount64() + backoffSec * 1000ULL;
+        }
+        // On explicit user Refresh during a 429, fall back to official `claude -p /usage` if not already run.
+        if (force && !cliFallback.ready && canRunCliRenew(60000ULL)) {
+            noteCliRenew();
+            runClaudeCliUsage(stop, cliFallback);
+        }
+        return cliFallback.ready ? cliFallback : out;
     }
     if (status == 401 || status == 403) {
-        markRejected();
-        return out;
+        std::lock_guard lock(apiMu);
+        authFailUntil = GetTickCount64() + 600000ULL;
+        if (hasFile) { hasAuthFailMtime = true; authFailMtime = mtime; }
+        return cliFallback.ready ? cliFallback : out;
     }
-    if (status != 200 || body.empty()) return out;
-
-    JsonObject resp{nullptr};
-    if (!JsonObject::TryParse(body, resp)) return out;
-    const bool got1 = parseClaudeOAuthWindow(resp, L"five_hour", out.p1, out.r1At, 300);
-    const bool got2 = parseClaudeOAuthWindow(resp, L"seven_day", out.p2, out.r2At, 10080);
-    if (got1 || got2) {
-        out.r1WinMins = 300;
-        out.r2WinMins = 10080;
-        out.ready = true;
-        out.hasLimits = true;
-        out.fromLiveApi = true;
-        out.sourceLabel = L"Claude canlı (OAuth)";
-        out.updatedAt = std::time(nullptr);
+    if (status == 200 && !body.empty()) {
+        if (parseClaudeOAuthUsageJson(body, out)) {
+            std::lock_guard lock(apiMu);
+            rateLimitUntil = 0;
+            authFailUntil = 0;
+            hasAuthFailMtime = false;
+            return out;
+        }
     }
-    return out;
+    return cliFallback.ready ? cliFallback : out;
 }
 
 void mergeClaudeTokens(AiPlanLive& dst, const AiPlanLive& src) {
@@ -2463,7 +2829,10 @@ void Dock::sampleProWidgets(bool forceWeb) {
                 ProLocalSnapshot snap;
                 if (needCpuPdh) sharedPdhCpu().primeAsync();
                 if (needTemp) snap.cpuTempC = readCpuTempC();
-                if (scanClaudeDesktop) readLocalClaudeDesktop(snap.ai[0]);
+                if (scanClaudeDesktop) {
+                    readLocalClaudeDesktop(snap.ai[0]);
+                    snap.claudeActivityAt = latestClaudeActivityEpoch();
+                }
                 if (scanClaude) {
                     AiPlanLive tokSnap;
                     readLocalClaude(tokSnap);
@@ -2480,12 +2849,16 @@ void Dock::sampleProWidgets(bool forceWeb) {
         } catch (const std::exception&) {}
     }
 
-    // Live Claude Code OAuth usage API refresh (45s when OAuth is active; 15s lightweight check when idle)
+    // Live Claude Code OAuth usage API refresh (20s during active Claude use, 45s when idle, 15s until live)
     const bool needClaudeLive = forceWeb || triple || active(ClaudeUsage) || active(ClaudePlanUsage) ||
         (aiLimits && (model.aiLimitFirst == 0 || model.aiLimitSecond == 0));
     if (needClaudeLive && !extra.aiLive[0].fromFeedFile && !extra.claudeLiveRequest.valid() &&
         (forceWeb || !extra.claudeLiveAt || stamp >= extra.claudeLiveAt)) {
-        extra.claudeLiveAt = stamp + (extra.aiLive[0].fromLiveApi ? 45000ULL : 15000ULL);
+        const bool claudeActiveNow = extra.claudeActiveUntil && stamp < extra.claudeActiveUntil;
+        const ULONGLONG claudeInterval = extra.aiLive[0].fromLiveApi
+            ? (claudeActiveNow ? 20000ULL : 45000ULL)
+            : 15000ULL;
+        extra.claudeLiveAt = stamp + claudeInterval;
         const HWND notify = hwnd;
         auto stop = extra.proStop;
         const bool manualForce = forceWeb;
@@ -2594,12 +2967,16 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
             auto live = extra.claudeLiveRequest.get();
             if (live.ready && !extra.aiLive[0].fromFeedFile) {
                 mergeClaudeTokens(live, extra.aiLive[0]);
+                // Preserve exact reset deadlines if a CLI fallback omitted timestamps while existing deadlines are still future.
+                const time_t nowT = std::time(nullptr);
+                if (live.r1At <= 0 && live.p1 >= 0 && live.p1 < 100 && extra.aiLive[0].r1At > nowT) live.r1At = extra.aiLive[0].r1At;
+                if (live.r2At <= 0 && live.p2 >= 0 && live.p2 < 100 && extra.aiLive[0].r2At > nowT) live.r2At = extra.aiLive[0].r2At;
                 if (!extra.aiLive[0].hasLimits || live.updatedAt >= extra.aiLive[0].updatedAt || !extra.aiLive[0].fromLiveApi) {
                     if (planLiveChanged(extra.aiLive[0], live)) dirty = true;
                     extra.aiLive[0] = std::move(live);
                 }
             } else if (!live.ready && extra.aiLive[0].fromLiveApi) {
-                extra.claudeLiveAt = std::min(extra.claudeLiveAt, stamp + 20000ULL);
+                extra.claudeLiveAt = std::min(extra.claudeLiveAt, stamp + 25000ULL);
             }
         } catch (const std::exception&) {}
     }
@@ -2614,10 +2991,22 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
             }
         } catch (const std::exception&) {}
     }
+    bool wakeClaudeLive = false;
     if (extra.proLocalRequest.valid() && extra.proLocalRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
             auto snap = extra.proLocalRequest.get();
             if (snap.cpuTempC >= 0 && snap.cpuTempC != extra.cpuTempC) { extra.cpuTempC = snap.cpuTempC; dirty = true; }
+            if (snap.claudeActivityAt > extra.claudeActivityAt) {
+                extra.claudeActivityAt = snap.claudeActivityAt;
+                const time_t nowT = std::time(nullptr);
+                if (nowT - snap.claudeActivityAt <= 300) {
+                    extra.claudeActiveUntil = stamp + 300000ULL;
+                    if (!extra.aiLive[0].fromFeedFile && snap.claudeActivityAt > extra.aiLive[0].updatedAt) {
+                        extra.claudeLiveAt = 0;
+                        wakeClaudeLive = true;
+                    }
+                }
+            }
             for (int i = 0; i < AiPlanCount; ++i) {
                 if (i == 2 && snap.ai[i].fromFeedFile) {
                     extra.antigravityLive = {};
@@ -2639,17 +3028,25 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
                     }
                     if (!snap.ai[0].hasTokens && extra.aiLive[0].hasTokens)
                         mergeClaudeTokens(snap.ai[0], extra.aiLive[0]);
-                    // Never let an older local Claude Desktop file overwrite a fresher live Claude OAuth snapshot
-                    // (even when 5h is 100% and r1At == 0!).
-                    if (extra.aiLive[0].fromLiveApi && extra.aiLive[0].hasLimits &&
-                        extra.aiLive[0].updatedAt >= snap.ai[0].updatedAt) {
-                        AiPlanLive merged = extra.aiLive[0];
-                        mergeClaudeTokens(merged, snap.ai[0]);
-                        if (planLiveChanged(extra.aiLive[0], merged)) {
-                            extra.aiLive[0] = std::move(merged);
-                            dirty = true;
+                    // Keep live OAuth data (which carries exact server resets_at and real-time %) instead of letting
+                    // Claude Desktop's 15-minute plan-usage-history.json overwrite it; if the desktop file is newer,
+                    // wake an immediate OAuth refresh instead and only fall back if OAuth has been stale >3 minutes.
+                    const time_t nowT = std::time(nullptr);
+                    if (extra.aiLive[0].fromLiveApi && extra.aiLive[0].hasLimits) {
+                        const bool oauthFresh = extra.aiLive[0].updatedAt > 0 && (nowT - extra.aiLive[0].updatedAt < 180);
+                        if (extra.aiLive[0].updatedAt >= snap.ai[0].updatedAt || oauthFresh) {
+                            if (snap.ai[0].updatedAt > extra.aiLive[0].updatedAt) {
+                                extra.claudeLiveAt = 0;
+                                wakeClaudeLive = true;
+                            }
+                            AiPlanLive merged = extra.aiLive[0];
+                            mergeClaudeTokens(merged, snap.ai[0]);
+                            if (planLiveChanged(extra.aiLive[0], merged)) {
+                                extra.aiLive[0] = std::move(merged);
+                                dirty = true;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
                 // Don't let an older local .codex/sessions JSONL overwrite a fresher codex app-server live snapshot
@@ -2671,6 +3068,9 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
             if (snap.mask & 4u) { extra.stripe = std::move(snap.stripe); dirty = true; }
             if (snap.mask & 8u) { extra.dataFast = std::move(snap.dataFast); dirty = true; }
         } catch (const std::exception&) {}
+    }
+    if (wakeClaudeLive && !extra.claudeLiveRequest.valid()) {
+        sampleProWidgets(false);
     }
     return dirty;
 }
@@ -2987,7 +3387,7 @@ void Dock::proPanel(Palette p) {
                            L"  ·  Haftalık: " + (pd.p2 >= 0 ? (num(pd.p2) + L"% kalan") : L"—");
                 detailLine = !wReset.empty()
                     ? (L"Haftalık limit sıfırlanma: " + wReset + L" (" + pd.r2 + L")")
-                    : L"Canlı Codex limitleri otomatik yenilenir (60 sn).";
+                    : L"Canlı Codex limitleri otomatik yenilenir (45 sn).";
                 detailLine2 = L"Geri sayım ve dolan pencereler her dakika güncellenir.";
                 metaLine = (live.sourceLabel.empty() ? L"Kaynak: Codex" : L"Kaynak: " + live.sourceLabel) +
                            (updated.empty() ? L"" : L" · " + updated);
@@ -3030,7 +3430,7 @@ void Dock::proPanel(Palette p) {
                            L"  ·  " + l2 + L": " + (pd.p2 >= 0 ? (num(pd.p2) + L"% kalan") : L"—");
                 detailLine = !r1Clk.empty() ? (l1 + L" sıfırlanma: " + r1Clk + L" (" + pd.r1 + L")")
                            : !r2Clk.empty() ? (l2 + L" sıfırlanma: " + r2Clk + L" (" + pd.r2 + L")")
-                           : (pd.fromFeedFile ? L"ai_usage.json 5 sn’de bir okunur." : L"Antigravity CLI limitleri 60 sn’de bir yenilenir.");
+                           : (pd.fromFeedFile ? L"ai_usage.json 5 sn’de bir okunur." : L"Antigravity CLI limitleri 45 sn’de bir yenilenir.");
                 detailLine2 = (!r1Clk.empty() && !r2Clk.empty())
                     ? (l2 + L" sıfırlanma: " + r2Clk + L" (" + pd.r2 + L")")
                     : L"Dock otomatik yenilenir.";

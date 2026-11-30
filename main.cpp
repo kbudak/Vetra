@@ -1135,7 +1135,7 @@ void Dock::position() {
     if (dockDragging || !bar.hwnd || !activeMonitor) return;
     pendingPosition = false;
     invalidateDockItems();
-    if (model.hideTaskbar && !nativeBarRevealed && !trayNeedsReveal) shellTaskbar.hide(true);
+    if (model.hideTaskbar && !nativeBarRevealed && !trayBusy() && !trayCaptureInFlight) shellTaskbar.hide(true);
     else if (!model.hideTaskbar) shellTaskbar.restore();
     if (model.visibility != DockVisibility::Reserved) reservations.clear();
     if (!layoutMonitorDock(activeMonitor, bar, work, monitorRect, dockOrigin, folded)) return;
@@ -1220,7 +1220,7 @@ void Dock::positionSheet(bool reopening) {
             if (trayMenuLoading) {
                 sheet.h = 104.f;
             } else {
-                float contentH = 62.f + (trayMenuUnavailable ? 24.f : 0.f);
+                float contentH = 62.f;
                 for (const auto& item : currentTrayMenu()) contentH += item.separator ? 9.f : 33.f;
                 sheet.h = std::clamp(contentH, 96.f, 520.f);
             }
@@ -2220,7 +2220,7 @@ void Dock::tick(bool pollWindows) {
     const auto t = now();
     const auto stamp = GetTickCount64();
     if (pollWindows) {
-        if (model.hideTaskbar && !nativeBarRevealed && !trayNeedsReveal) shellTaskbar.hide();
+        if (model.hideTaskbar && !nativeBarRevealed && !trayBusy() && !trayCaptureInFlight) shellTaskbar.hide();
         if (model.visibility == DockVisibility::Reserved) {
             for (auto& [mon, res] : reservations) res.verify();
         }
@@ -2346,6 +2346,7 @@ void Dock::requestNativeFlyout(NativeFlyout flyout) {
     nativeFlyout = flyout;
     nativeFlyoutTries = 0;
     nativeQuickOpen = false;
+    nativeTrayOpen = false;
     nativeBarRevealed = true;
     shellTaskbar.revealPrimary();
     if (model.topmost)
@@ -2361,6 +2362,21 @@ void Dock::updateNativeFlyout() {
         nativeQuickOpen = true;
         systemShortcut('A');
         if (SetTimer(hwnd, 8, 350, nullptr)) return;
+    }
+    if (flyout == NativeFlyout::Tray) {
+        nativeTrayOpen = true;
+        nativeFlyoutTries = 24;
+        openWindowsTrayMenu();
+    }
+    if (nativeTrayOpen) {
+        if (isWindowsTrayMenuOpen()) {
+            nativeFlyoutTries = 0;
+            if (SetTimer(hwnd, 8, 150, nullptr)) return;
+        } else if (nativeFlyoutTries > 0) {
+            --nativeFlyoutTries;
+            if (SetTimer(hwnd, 8, 150, nullptr)) return;
+        }
+        nativeTrayOpen = false;
     }
     if (nativeQuickOpen) {
         const HWND quick = FindWindowW(L"ControlCenterWindow", nullptr);
@@ -2450,6 +2466,9 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         reservations.clear();
         tray(true);
         if (model.hideTaskbar) shellTaskbar.start();
+        stopTraySync();
+        trayIcons.clear();
+        if (panel && page == SystemTray && !sheetClosing) refreshSystemTray(true);
         position();
         return 0;
     }

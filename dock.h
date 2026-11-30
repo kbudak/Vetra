@@ -157,9 +157,10 @@ public:
     View bar, sheet;
     ShellTaskbar shellTaskbar;
     std::map<HMONITOR, ScreenReservation> reservations;
-    enum class NativeFlyout { None, Quick };
+    enum class NativeFlyout { None, Quick, Tray };
     NativeFlyout nativeFlyout = NativeFlyout::None;
-    bool nativeBarRevealed = false, nativeQuickOpen = false, volumeDrag = false;
+    bool nativeBarRevealed = false, nativeQuickOpen = false, nativeTrayOpen = false, volumeDrag = false;
+    TrayItem nativeTrayItem;
     Box barVolumeCard{}, barVolumeTrack{}, quickVolumeTrack{}, opacitySliderTrack{};
     Box statusVolumeHit{}, statusKeyboardHit{};
     HWND lastExternalFg{};
@@ -180,25 +181,14 @@ public:
     std::vector<size_t> trayMenuPath;
     int trayMenuIconIndex = -1;
     int trayPendingMenuIndex = -1;
-    ULONGLONG trayRightClickStartedAt = 0;
-    bool trayMenuLoading = false, trayMenuUnavailable = false;
-    int trayActionIndex = -1, trayCaptureTries = 0, trayPopupSeenTries = 0;
-    Text trayActionName;
-    Text trayExpectedStem;
-    POINT trayActionPoint{}, trayLocalOffset{}, trayNativeClick{}, traySavedCursor{};
-    RECT trayLastOvRect{};
-    HWND trayOverflow{};
-    HWND trayCapturedMenuHwnd{};
+    bool trayMenuLoading = false;
+    POINT trayActionPoint{};
     HWND trayLastPopupHwnd{};
-    HWND trayPreForeground{};
-    DWORD trayMenuOwnerPid = 0;
-    std::vector<TrayWindowSnap> trayPreWindows;
-    std::vector<HWND> trayIgnoredPopups;
     TrayMenuItem trayPendingExec;
-    bool trayLoading = false, trayNeedsReveal = false, trayCaptureInFlight = false;
+    bool trayLoading = false, trayCaptureInFlight = false;
+    bool trayCaptureForce = false;
     uint64_t trayCaptureGen = 0;
     uint64_t trayActionGen = 0;
-    std::shared_ptr<std::atomic<bool>> trayCaptureCancel;
     HWINEVENTHOOK windowHook{};
     bool windowSyncScheduled = false;
     bool pendingPosition = false;
@@ -351,7 +341,6 @@ public:
     explicit Dock(HINSTANCE inst) : instance(inst) {}
     ~Dock() {
         if (extra.proStop) extra.proStop->store(true);
-        if (trayCaptureCancel) trayCaptureCancel->store(true);
         stopWindowHook();
         stopTraySync();
     }
@@ -453,7 +442,6 @@ public:
     void showSystemQuick();
     void showSystemTray(float x = -1);
     void refreshSystemTray(bool forceReload = false);
-    void pollTrayCapture();
     void pollTrayWorker();
     void prewarmTrayCaches();
     void startWindowHook();
@@ -473,7 +461,9 @@ public:
     Design::TrayGridLayout trayGridLayout() const;
     bool trayBusy() const { return trayAction != TrayAction::None && trayAction != TrayAction::Capture; }
     bool isTrayShellWindow(HWND w) const;
-    bool invokeSystemTray();
+    void showWindowsTrayMenu(const TrayItem& item);
+    void openWindowsTrayMenu();
+    bool isWindowsTrayMenuOpen() const;
     void requestNativeFlyout(NativeFlyout flyout);
     void updateNativeFlyout();
     void systemShortcut(WORD key, bool control = false);

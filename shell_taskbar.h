@@ -3,7 +3,6 @@
 
 class ShellTaskbar {
     bool guarded = false;
-    bool autohideApplied = false;
     UINT originalState = 0;
     HANDLE cancelWatchdog{};
 public:

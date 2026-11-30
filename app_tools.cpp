@@ -222,8 +222,14 @@ void Dock::loadApps() {
 void Dock::updateInstalledApps() {
     if (!installedRequest.valid() || installedRequest.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
         return;
-    auto apps = installedRequest.get();
     KillTimer(hwnd, InstalledAppsTick);
+    std::vector<Shortcut> apps;
+    try {
+        apps = installedRequest.get();
+    } catch (const std::exception&) {
+        installedAt = 0;
+        return;
+    }
     std::vector<std::shared_ptr<Gdiplus::Bitmap>> images(apps.size());
     for (size_t i = 0; i < apps.size(); ++i) {
         const auto found = std::find_if(installedApps.begin(), installedApps.end(), [&](const Shortcut& old) {
