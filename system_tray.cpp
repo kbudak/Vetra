@@ -245,13 +245,15 @@ void dismissOverflowWindow(HWND overflow, HWND foregroundRestore = nullptr,
         Sleep(2);
     }
 
-    // Only send VK_ESCAPE if overflow ITSELF is still foreground (never leak Escape to the target app!).
+    // Target VK_ESCAPE directly to the overflow HWND (never global SendInput, which can race
+    // with SetForegroundWindow(panel) and accidentally close Vetra's own panel!).
     if (IsWindow(overflow) && IsWindowVisible(overflow) && GetForegroundWindow() == overflow) {
-        INPUT esc[2]{};
-        esc[0].type = esc[1].type = INPUT_KEYBOARD;
-        esc[0].ki.wVk = esc[1].ki.wVk = VK_ESCAPE;
-        esc[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput(ARRAYSIZE(esc), esc, sizeof(INPUT));
+        PostMessageW(overflow, WM_KEYDOWN, VK_ESCAPE, 0x00010001);
+        PostMessageW(overflow, WM_KEYUP, VK_ESCAPE, 0xC0010001);
+        if (const HWND bridge = FindWindowExW(overflow, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr)) {
+            PostMessageW(bridge, WM_KEYDOWN, VK_ESCAPE, 0x00010001);
+            PostMessageW(bridge, WM_KEYUP, VK_ESCAPE, 0xC0010001);
+        }
         for (int w = 0; w < 16 && IsWindow(overflow) && IsWindowVisible(overflow); ++w) {
             moveOverflowOffscreen(overflow);
             Sleep(2);
@@ -3285,6 +3287,8 @@ struct TrayWorkerResult {
     uint64_t generation = 0;
     bool ok = false;
     bool executed = false;
+    bool dismissPending = false;
+    bool finalizeOnly = false;
     int iconIndex = -1;
     HWND lastPopupHwnd{};
     std::vector<TrayItem> items;
@@ -3312,7 +3316,14 @@ void publishTrayResult(const TrayJob& job, uint64_t seq, TrayWorkerResult result
     std::lock_guard lock(gResultMutex);
     if (jobCancelled(seq)) return;
     const bool wake = !gWorkerResult;
-    gWorkerResult = std::move(result);
+    // Never let a finalize-only completion signal drop an unconsumed icon payload on the UI thread:
+    // merge finalize into the pending payload by clearing its dismissPending flag instead.
+    if (result.finalizeOnly && gWorkerResult && gWorkerResult->kind == TrayJobKind::Capture &&
+        gWorkerResult->generation == result.generation && !gWorkerResult->finalizeOnly) {
+        gWorkerResult->dismissPending = false;
+    } else {
+        gWorkerResult = std::move(result);
+    }
     if (wake && !PostMessageW(job.notifyHwnd, TrayWorkerMsg, 0, 0)) gWorkerResult.reset();
 }
 
@@ -3682,20 +3693,31 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
         }
 
         // Publish icons to the UI thread IMMEDIATELY before dismissing the offscreen overflow window
-        // so the user never waits 100+ ms on Explorer's dismiss animation before seeing the grid!
+        // so the user never waits 100+ ms on Explorer's dismiss animation before seeing the grid,
+        // while keeping trayCaptureInFlight armed until dismiss completes so WA_INACTIVE never closes the panel!
+        const bool needDismiss = overflow && !hasPendingFollowupJob();
         if (!jobCancelled(seq)) {
             appendButtons(promoted, nullptr);
             res.ok = !res.items.empty();
+            res.dismissPending = needDismiss;
             publishTrayResult(job, seq, std::move(res));
         }
 
         // If user clicked an icon right away, leave the already-open overflow for the follow-up job!
-        if (overflow && !hasPendingFollowupJob()) {
+        if (needDismiss) {
             dismissOverflowWindow(overflow, job.panelHwnd, uia, taskbar, false, cachedChevron.Get());
         }
         if (revealed && IsWindowVisible(taskbar)) ShowWindowAsync(taskbar, SW_HIDE);
         gGuardHideTaskbar.store(false, std::memory_order_relaxed);
         if (!hasPendingFollowupJob()) setTrayGuardMode(0, false, false);
+        if (needDismiss && !jobCancelled(seq)) {
+            TrayWorkerResult done{};
+            done.kind = TrayJobKind::Capture;
+            done.generation = job.generation;
+            done.ok = true;
+            done.finalizeOnly = true;
+            publishTrayResult(job, seq, std::move(done));
+        }
         return;
     }
 
@@ -4169,6 +4191,7 @@ void Dock::stopTraySync(bool forceRestore, bool preserveExecutedPopup) {
     ++trayCaptureGen;
     ++trayActionGen;
     trayCaptureInFlight = false;
+    trayCaptureGraceUntil = 0;
     trayAction = TrayAction::None;
     trayPendingMenuIndex = -1;
 
@@ -4228,6 +4251,7 @@ void Dock::showSystemTray(float x) {
     trayMenuItems.clear();
     trayLastPopupHwnd = nullptr;
     trayLoading = trayIcons.empty();
+    trayCaptureGraceUntil = GetTickCount64() + 320ULL;
     open(SystemTray, x);
     refreshSystemTray(false);
 }
@@ -4252,6 +4276,7 @@ void Dock::refreshSystemTray(bool forceReload) {
     if (!FindWindowW(L"Shell_TrayWnd", nullptr) && !FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
         trayLoading = false;
         trayCaptureInFlight = false;
+    trayCaptureGraceUntil = 0;
         if (panel && page == SystemTray) paintSheet();
         return;
     }
@@ -4279,7 +4304,19 @@ void Dock::pollTrayWorker() {
             auto& res = *result;
             if (res.kind == TrayJobKind::Capture) {
                 if (res.generation != trayCaptureGen) return;
-                trayCaptureInFlight = false;
+                if (res.finalizeOnly) {
+                    trayCaptureInFlight = false;
+                    trayCaptureGraceUntil = GetTickCount64() + 260ULL;
+                    if (panel && page == SystemTray && !sheetClosing && trayMenuIconIndex < 0 && trayPendingMenuIndex < 0) {
+                        const HWND fg = GetForegroundWindow();
+                        if (fg != panel) SetForegroundWindow(panel);
+                    }
+                    return;
+                }
+                if (!res.dismissPending) {
+                    trayCaptureInFlight = false;
+                    trayCaptureGraceUntil = GetTickCount64() + 220ULL;
+                }
                 if (res.ok) {
                     const auto oldGrid = trayGridLayout();
                     const bool wasEmpty = trayIcons.empty();
@@ -4300,14 +4337,19 @@ void Dock::pollTrayWorker() {
                     const bool dimsChanged = wasEmpty || oldGrid.cols != newGrid.cols || oldGrid.visibleRows != newGrid.visibleRows;
                     trayLoading = false;
                     if (panel && page == SystemTray && !sheetClosing && trayMenuIconIndex < 0 && trayPendingMenuIndex < 0) {
+                        const bool prevOpening = openingSheet;
+                        openingSheet = true;
                         if (dimsChanged) {
                             triggerSheetContentAnim(0.f, 5.f);
                             positionSheet();
                         } else if (listChanged) {
                             paintSheet();
                         }
-                        const HWND fg = GetForegroundWindow();
-                        if (!fg || isTrayShellWindow(fg)) SetForegroundWindow(panel);
+                        if (!res.dismissPending) {
+                            const HWND fg = GetForegroundWindow();
+                            if (!fg || isTrayShellWindow(fg)) SetForegroundWindow(panel);
+                        }
+                        openingSheet = prevOpening;
                     }
                 } else {
                     trayLoading = false;
@@ -4428,6 +4470,7 @@ void Dock::startTrayIconAction(int index, TrayAction action, POINT screenPt) {
 
     KillTimer(hwnd, TraySyncTick);
     trayCaptureInFlight = false;
+    trayCaptureGraceUntil = 0;
     ++trayCaptureGen;
 
     POINT clickPt = screenPt;
@@ -4561,7 +4604,9 @@ void Dock::finishTrayMenu(bool executed) {
         openingSheet = true;
         sheet.resetMotion();
         menuHoverVisible = false;
+        menuHoverAlpha = 0.f;
         menuHoverY.initialized = false;
+        menuHoverH.initialized = false;
         if (capture) triggerSheetContentAnim(16.f, 0.f);
         positionSheet();
         safeSetForeground(panel);
@@ -4584,7 +4629,9 @@ void Dock::backTrayMenu() {
     listOffset = 0;
     sheet.resetMotion();
     menuHoverVisible = false;
+    menuHoverAlpha = 0.f;
     menuHoverY.initialized = false;
+    menuHoverH.initialized = false;
     triggerSheetContentAnim(-16.f, 0.f);
     positionSheet();
 }

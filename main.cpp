@@ -89,8 +89,8 @@ void Dock::refreshDisplayTiming() {
             hz = static_cast<double>(timing.rateRefresh.uiNumerator) / timing.rateRefresh.uiDenominator;
     }
     if (hz < 30.0) hz = 60.0;
-    // Use an integer display divisor above 90 Hz so software-rasterized layered updates stay VSync-even with half the CPU.
-    animationPeriodMs = 1000.0 * std::ceil(hz / 90.0) / hz;
+    // Use an integer display divisor above 145 Hz so 60/120/144 Hz panels run at native smoothness.
+    animationPeriodMs = 1000.0 * std::ceil(hz / 145.0) / hz;
     animIntervalMs = static_cast<UINT>(std::lround(animationPeriodMs));
     if (animTimerActive) {
         nextAnimTickMs = animNowMs() + animationPeriodMs;
@@ -212,9 +212,25 @@ void Dock::animateFrame() {
         appIndMoving = true;
     }
 
+    bool menuAlphaMoving = false;
+    if (panel && !sheetClosing) {
+        const float aTarget = menuHoverVisible ? 1.f : 0.f;
+        if (menuHoverAlpha != aTarget) {
+            const float aK = motionEnabled() ? (1.f - std::exp((aTarget > menuHoverAlpha ? -22.f : -14.f) * dt)) : 1.f;
+            menuHoverAlpha += (aTarget - menuHoverAlpha) * aK;
+            if (std::abs(aTarget - menuHoverAlpha) <= 0.003f) menuHoverAlpha = aTarget;
+            menuAlphaMoving = true;
+        }
+        if (!menuHoverVisible && menuHoverAlpha <= 0.003f) {
+            menuHoverAlpha = 0.f;
+            menuHoverY.initialized = false;
+            menuHoverH.initialized = false;
+        }
+    }
     const bool navMoving = panel && !sheetClosing &&
         (advance(studioNavY, 0.2f, 1.5f) | advance(catalogNavY, 0.2f, 1.5f) |
-         advance(catalogScrollY, 0.2f, 1.5f) | advance(menuHoverY, 0.2f, 1.5f));
+         advance(catalogScrollY, 0.2f, 1.5f) | advance(menuHoverY, 0.1f, 0.8f) |
+         advance(menuHoverH, 0.1f, 0.8f) | menuAlphaMoving);
 
     const bool bounceMoving = appBounceAtMs > 0.0;
     if (bounceMoving && nowMs - appBounceAtMs >= 540.0) appBounceAtMs = 0.0;
@@ -314,16 +330,16 @@ bool Dock::advanceViewMotion(View& view, float dt) {
     view.pressVals.resize(n, 0.f);
     if (n == 0) return false;
     const bool smooth = motionEnabled();
-    const float kIn = smooth ? (1.f - std::exp(-38.f * dt)) : 1.f;
-    const float kOut = smooth ? (1.f - std::exp(-28.f * dt)) : 1.f;
-    const float kPress = smooth ? (1.f - std::exp(-42.f * dt)) : 1.f;
+    const float kIn = smooth ? (1.f - std::exp(-22.f * dt)) : 1.f;
+    const float kOut = smooth ? (1.f - std::exp(-14.f * dt)) : 1.f;
+    const float kPress = smooth ? (1.f - std::exp(-32.f * dt)) : 1.f;
     bool moving = false;
     for (size_t i = 0; i < n; ++i) {
         const float hTarget = (static_cast<int>(i) == view.hover || static_cast<int>(i) == view.key) ? 1.f : 0.f;
         float& hv = view.hoverVals[i];
         if (hv != hTarget) {
             hv += (hTarget - hv) * (hTarget > hv ? kIn : kOut);
-            if (std::abs(hTarget - hv) <= 0.008f) hv = hTarget;
+            if (std::abs(hTarget - hv) <= 0.003f) hv = hTarget;
             moving = true;
         }
 
@@ -331,7 +347,7 @@ bool Dock::advanceViewMotion(View& view, float dt) {
         float& pv = view.pressVals[i];
         if (pv != pTarget) {
             pv += (pTarget - pv) * kPress;
-            if (std::abs(pTarget - pv) <= 0.005f) pv = pTarget;
+            if (std::abs(pTarget - pv) <= 0.003f) pv = pTarget;
             moving = true;
         }
     }
@@ -347,7 +363,15 @@ void Dock::changeHover(View& view, int hovered) {
             view.hoverVals[i] = static_cast<int>(i) == hovered ? 1.f : 0.f;
         return;
     }
-    startAnimTimer();
+    if (!animTimerActive && hwnd) {
+        const double nowMs = animNowMs();
+        lastAnimTickMs = nowMs;
+        nextAnimTickMs = nowMs + 1.0;
+        animTimerActive = true;
+        armAnimTimer();
+    } else {
+        startAnimTimer();
+    }
 }
 
 void Dock::setPressed(View& view, int pressed) {
@@ -1252,7 +1276,9 @@ void Dock::positionSheet(bool reopening) {
         sheet.resetMotion();
         switchAtMs = 0.0;
         menuHoverVisible = false;
+        menuHoverAlpha = 0.f;
         menuHoverY.initialized = false;
+        menuHoverH.initialized = false;
         if (page == Studio && tab == 1) {
             catalogTime = now();
             catalogScrollY.snap(0.f);
@@ -1407,6 +1433,8 @@ void Dock::open(int id, float x, bool focus) {
     studioNavY.initialized = false;
     catalogNavY.initialized = false;
     menuHoverY.initialized = false;
+    menuHoverH.initialized = false;
+    menuHoverAlpha = 0.f;
     menuHoverVisible = false;
     openingSheet = true;
     positionSheet(reopening);
@@ -2991,8 +3019,19 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ACTIVATE: {
         const HWND target = reinterpret_cast<HWND>(lp);
+        const bool trayGrace = (page == SystemTray) &&
+            (trayCaptureInFlight || (trayCaptureGraceUntil && GetTickCount64() < trayCaptureGraceUntil));
+        bool clickedOutside = false;
+        if (trayGrace && panel && ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) {
+            POINT cp{};
+            RECT pr{}, dr{};
+            if (GetCursorPos(&cp) && GetWindowRect(panel, &pr) && GetWindowRect(bar.hwnd, &dr) &&
+                !PtInRect(&pr, cp) && !PtInRect(&dr, cp)) {
+                clickedOutside = true;
+            }
+        }
         const bool trayKeepOpen = (page == SystemTray) &&
-            (trayBusy() || (trayCaptureInFlight && (!target || isTrayShellWindow(target))));
+            (trayBusy() || (trayGrace && !clickedOutside));
         if (!isBar && w == panel && !openingSheet && !sheetClosing && !modal && !trayKeepOpen && LOWORD(wp) == WA_INACTIVE) {
             if (target != bar.hwnd && target != panel) {
                 if (dockEditMode) { dockEditMode = false; dockEditSpring.snap(0.f); KillTimer(hwnd, 4); position(); }
@@ -3087,7 +3126,8 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 extra.mediaProgressPaintAt = stamp + 250;
                 paintBar();
             }
-            const bool trayKeepOpen = (page == SystemTray) && (trayBusy() || trayCaptureInFlight);
+            const bool trayKeepOpen = (page == SystemTray) &&
+                (trayBusy() || trayCaptureInFlight || (trayCaptureGraceUntil && stamp < trayCaptureGraceUntil));
             const bool hoverPanel = (page == ChromeWindows && chromeHoverPanel);
             if (panel && !sheetClosing && !modal && !openingSheet && !trayKeepOpen && !hoverPanel &&
                 GetForegroundWindow() != panel &&

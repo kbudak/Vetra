@@ -426,16 +426,27 @@ void Dock::contextMenu(Palette p) {
     const int activeIdx = sheet.hover >= 0 ? sheet.hover : sheet.key;
     if (activeIdx >= 0 && activeIdx < static_cast<int>(ARRAYSIZE(rows))) {
         const float targetY = rows[activeIdx].y;
-        if (!menuHoverY.initialized) menuHoverY.snap(targetY);
-        else { menuHoverY.setTarget(targetY, motionEnabled()); if (motionEnabled()) startAnimTimer(); }
+        if (!menuHoverY.initialized || menuHoverAlpha <= 0.04f) {
+            menuHoverY.snap(targetY);
+            menuHoverH.snap(33.f);
+        } else {
+            menuHoverY.setTarget(targetY, motionEnabled());
+            menuHoverH.setTarget(33.f, motionEnabled());
+        }
         menuHoverVisible = true;
-    } else menuHoverVisible = false;
-    if (menuHoverVisible && menuHoverY.initialized) {
-        const Box pill = box(11, menuHoverY.value, 220, 33);
+        if (motionEnabled()) startAnimTimer();
+        else menuHoverAlpha = 1.f;
+    } else {
+        if (menuHoverVisible && motionEnabled()) startAnimTimer();
+        else if (!motionEnabled()) menuHoverAlpha = 0.f;
+        menuHoverVisible = false;
+    }
+    if (menuHoverAlpha > 0.005f && menuHoverY.initialized) {
+        const Box pill = box(11, menuHoverY.value, 220, menuHoverH.initialized ? menuHoverH.value : 33.f);
         if (p.glass) {
-            d.fill(pill, 10, tint(p.light ? 0x10141A : 0xFFFFFF, .10f));
-            d.glassRim(pill, 10, .30f);
-        } else d.fill(pill, 10, tint(p.action));
+            d.fill(pill, 10, tint(p.light ? 0x10141A : 0xFFFFFF, .10f * menuHoverAlpha));
+            d.glassRim(pill, 10, .30f * menuHoverAlpha);
+        } else d.fill(pill, 10, tint(p.action, menuHoverAlpha));
     }
     d.line(22, 119, 215, 119, tint(0x646870, .22f));
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(rows)); ++i) {
@@ -443,9 +454,9 @@ void Dock::contextMenu(Palette p) {
         const auto row = box(11, item.y, 220, 33);
         hit(sheet, row, item.run);
         const float hot = sheet.hoverAmount();
-        const unsigned inkColor = (!p.glass && i == activeIdx) ? p.activeInk :
-            item.destructive ? (p.light ? 0xB52D39 : 0xFF7879) : p.ink;
-        d.text(item.label, box(22 + 1.5f * hot, item.y, 195, 33), Body, tint(inkColor));
+        const unsigned baseInk = item.destructive ? (p.light ? 0xB52D39 : 0xFF7879) : p.ink;
+        const unsigned inkColor = (!p.glass && hot > 0.01f) ? mixRgb(baseInk, p.activeInk, hot) : baseInk;
+        d.text(item.label, box(22 + 2.f * hot, item.y, 195, 33), Body, tint(inkColor));
     }
 }
 
@@ -557,6 +568,52 @@ void Dock::systemTray(Palette p) {
             maxOffset = std::max(0, itemCount - fit);
         }
         listOffset = std::clamp(listOffset, 0, maxOffset);
+        // Pre-compute visible menu row positions so the gliding hover pill renders smoothly behind items.
+        const int firstRowHit = static_cast<int>(sheet.hits.size());
+        const int activeMenuHit = sheet.hover >= 0 ? sheet.hover : sheet.key;
+        float hoverTargetY = -1.f;
+        {
+            float sy = y;
+            int simHit = firstRowHit;
+            for (int i = listOffset; i < itemCount; ++i) {
+                const auto& item = menu[i];
+                if (item.separator) {
+                    if (sy + 9.f > maxY) break;
+                    sy += 9.f;
+                    continue;
+                }
+                if (sy + 31.f > maxY + 2.f) break;
+                if (!item.disabled) {
+                    if (simHit == activeMenuHit) hoverTargetY = sy;
+                    ++simHit;
+                }
+                sy += 33.f;
+            }
+        }
+        if (hoverTargetY >= 0.f) {
+            if (!menuHoverY.initialized || menuHoverAlpha <= 0.04f) {
+                menuHoverY.snap(hoverTargetY);
+                menuHoverH.snap(31.f);
+            } else {
+                menuHoverY.setTarget(hoverTargetY, motionEnabled());
+                menuHoverH.setTarget(31.f, motionEnabled());
+            }
+            menuHoverVisible = true;
+            if (motionEnabled()) startAnimTimer();
+            else menuHoverAlpha = 1.f;
+        } else {
+            if (menuHoverVisible && motionEnabled()) startAnimTimer();
+            else if (!motionEnabled()) menuHoverAlpha = 0.f;
+            menuHoverVisible = false;
+        }
+        if (menuHoverAlpha > 0.005f && menuHoverY.initialized) {
+            const Box pill = box(12, menuHoverY.value, sheet.w - 24, menuHoverH.initialized ? menuHoverH.value : 31.f);
+            if (glass) {
+                d.fill(pill, 10, tint(p.light ? 0x10141A : 0xFFFFFF, .10f * menuHoverAlpha));
+                d.glassRim(pill, 10, .30f * menuHoverAlpha);
+            } else d.fill(pill, 9, tint(p.action, menuHoverAlpha));
+        }
+
         for (int i = listOffset; i < itemCount; ++i) {
             const auto& item = menu[i];
             if (item.separator) {
@@ -578,25 +635,22 @@ void Dock::systemTray(Palette p) {
                         listOffset = 0;
                         sheet.resetMotion();
                         menuHoverVisible = false;
+                        menuHoverAlpha = 0.f;
                         menuHoverY.initialized = false;
+                        menuHoverH.initialized = false;
                         triggerSheetContentAnim(16.f, 0.f);
                         positionSheet();
                     });
                 }
                 hot = sheet.hoverAmount();
             }
-            if (hot > 0.f) {
-                if (glass) {
-                    d.fill(row, 10, tint(p.light ? 0x10141A : 0xFFFFFF, .10f * hot));
-                    d.glassRim(row, 10, .30f * hot);
-                } else d.fill(row, 9, tint(p.action, hot));
-            }
+            const unsigned baseRgb = isExitLabel(item.label) ? (p.light ? 0xB52D39 : 0xFF7879) : p.ink;
             const Color ink = item.disabled ? tint(p.muted, .45f)
-                : (!glass && hot > .6f) ? tint(p.activeInk)
-                : isExitLabel(item.label) ? tint(p.light ? 0xB52D39 : 0xFF7879) : tint(p.ink);
+                : (!glass && hot > 0.01f) ? tint(mixRgb(baseRgb, p.activeInk, hot))
+                : tint(baseRgb);
             if (item.checked) d.icon(Check, box(19.f, y + 8.f, 14.f, 14.f), ink);
             if (hasSub) d.icon(ChevronRight, box(sheet.w - 31.f, y + 8.f, 14.f, 14.f), ink);
-            const float textX = (item.checked ? 39.f : 22.f) + 1.2f * hot;
+            const float textX = (item.checked ? 39.f : 22.f) + 1.8f * hot;
             d.text(item.label, box(textX, y, sheet.w - textX - (hasSub ? 35.f : 18.f), 31),
                 item.isDefault ? Strong : Body, ink);
             y += 33.f;

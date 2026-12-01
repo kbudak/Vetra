@@ -187,6 +187,7 @@ public:
     TrayMenuItem trayPendingExec;
     bool trayLoading = false, trayCaptureInFlight = false;
     bool trayCaptureForce = false;
+    ULONGLONG trayCaptureGraceUntil = 0;
     uint64_t trayCaptureGen = 0;
     uint64_t trayActionGen = 0;
     HWINEVENTHOOK windowHook{};
@@ -330,7 +331,9 @@ public:
     Spring studioNavY{0.f, 0.f, 0.f, 0.16f, false};
     Spring catalogNavY{0.f, 0.f, 0.f, 0.16f, false};
     Spring catalogScrollY{0.f, 0.f, 0.f, 0.18f, true};
-    Spring menuHoverY{0.f, 0.f, 0.f, 0.13f, false};
+    Spring menuHoverY{0.f, 0.f, 0.f, 0.145f, false};
+    Spring menuHoverH{33.f, 33.f, 0.f, 0.145f, false};
+    float menuHoverAlpha = 0.f;
     bool menuHoverVisible = false;
     Text appBounceKey;
     double appBounceAtMs = 0.0;

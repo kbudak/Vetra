@@ -1243,6 +1243,52 @@ void Dock::appPanel(Palette p) {
 
             float y = jumpTop;
             const float rightPad = scrollable ? 24.f : 17.f;
+            const int activeJumpHit = sheet.hover >= 0 ? sheet.hover : sheet.key;
+            float hoverTargetY = -1.f;
+            {
+                float sy = jumpTop;
+                int simHit = static_cast<int>(sheet.hits.size());
+                for (int idx = listOffset; idx < static_cast<int>(entries.size()); ++idx) {
+                    const auto& entry = entries[idx];
+                    const float preGap = (entry.isHeader && idx > listOffset) ? 4.f : 0.f;
+                    const float rowH = entry.isHeader ? AppMenuCatH : AppMenuItemH;
+                    const float minNeed = entry.isHeader ? (AppMenuCatH + AppMenuItemH) : rowH;
+                    if (sy + preGap + minNeed > jumpTop + jumpViewH + 0.5f) break;
+                    sy += preGap;
+                    if (!entry.isHeader && entry.item) {
+                        if (simHit == activeJumpHit) hoverTargetY = sy;
+                        ++simHit;
+                    }
+                    sy += rowH;
+                }
+            }
+            if (hoverTargetY >= 0.f) {
+                if (!menuHoverY.initialized || menuHoverAlpha <= 0.04f) {
+                    menuHoverY.snap(hoverTargetY);
+                    menuHoverH.snap(AppMenuItemH - 2.f);
+                } else {
+                    menuHoverY.setTarget(hoverTargetY, motionEnabled());
+                    menuHoverH.setTarget(AppMenuItemH - 2.f, motionEnabled());
+                }
+                menuHoverVisible = true;
+                if (motionEnabled()) startAnimTimer();
+                else menuHoverAlpha = 1.f;
+            } else {
+                if (menuHoverVisible && motionEnabled()) startAnimTimer();
+                else if (!motionEnabled()) menuHoverAlpha = 0.f;
+                menuHoverVisible = false;
+            }
+            if (menuHoverAlpha > 0.005f && menuHoverY.initialized) {
+                const Box pill = box(17.f, menuHoverY.value, sheet.w - 17.f - rightPad,
+                    menuHoverH.initialized ? menuHoverH.value : (AppMenuItemH - 2.f));
+                if (p.glass) {
+                    d.fill(pill, 9.f, tint(p.light ? 0x10141A : 0xFFFFFF, .10f * menuHoverAlpha));
+                    d.glassRim(pill, 9.f, .26f * menuHoverAlpha);
+                } else {
+                    d.fill(pill, 9.f, tint(p.accent, .14f * menuHoverAlpha));
+                }
+            }
+
             for (int idx = listOffset; idx < static_cast<int>(entries.size()); ++idx) {
                 const auto& entry = entries[idx];
                 const float preGap = (entry.isHeader && idx > listOffset) ? 4.f : 0.f;
@@ -1263,21 +1309,13 @@ void Dock::appPanel(Palette p) {
                         launchJumpItem(itemCopy);
                     });
                     const float hot = sheet.hoverAmount();
-                    if (hot > 0.f) {
-                        if (p.glass) {
-                            d.fill(b, 9.f, tint(p.light ? 0x10141A : 0xFFFFFF, .10f * hot));
-                            d.glassRim(b, 9.f, .24f * hot);
-                        } else {
-                            d.fill(b, 9.f, tint(p.accent, .14f * hot));
-                        }
-                    }
                     if (entry.item->icon) {
                         d.image(entry.item->icon, box(b.left + 8.f, b.top + 6.f, 17.f, 17.f), p.light);
                     } else {
                         const Glyph g = entry.item->isFolder ? FolderIcon : (entry.isTask ? Play : Document);
                         d.icon(g, box(b.left + 9.f, b.top + 7.f, 15.f, 15.f), tint(p.accent, .88f));
                     }
-                    d.text(entry.item->label, box(b.left + 33.f, b.top, width(b) - 41.f, height(b)),
+                    d.text(entry.item->label, box(b.left + 33.f + 1.5f * hot, b.top, width(b) - 41.f, height(b)),
                         Body, tint(p.ink));
                 }
                 y += rowH;
