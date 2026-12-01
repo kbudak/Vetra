@@ -12,6 +12,7 @@ constexpr wchar_t OrigStateProperty[] = L"Vetra.OrigTaskbarState.v1";
 constexpr wchar_t SecondaryLayerProperty[] = L"Vetra.LayeredTaskbar.v1";
 constexpr wchar_t PrimaryLayerProperty[] = L"Vetra.PrimaryLayer.v1";
 constexpr wchar_t PrimaryRgnProperty[] = L"Vetra.PrimaryRgn.v1";
+constexpr wchar_t BarTransparentProperty[] = L"Vetra.BarTransparent.v1";
 constexpr wchar_t LegacyProperty[] = L"PrismDock.HiddenTaskbar.v1";
 constexpr wchar_t RestoreMode[] = L"--restore-taskbar";
 
@@ -103,58 +104,99 @@ bool ownerExited(HANDLE marker) {
     return exited;
 }
 
-void hideSecondarySurface(HWND window, HANDLE owner) {
-    wchar_t name[40]{};
-    if (!GetClassNameW(window, name, ARRAYSIZE(name)) || wcscmp(name, L"Shell_SecondaryTrayWnd") != 0) return;
-    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    const bool ownLayer = GetPropW(window, SecondaryLayerProperty) != nullptr;
-    if ((style & WS_EX_LAYERED) && !ownLayer) return;
+constexpr LONG_PTR kNoRedirExStyle = 0x00200000L;
 
-    // Explorer can show the bar again while applying a new work area. Keep its
-    // pixels transparent before any AppBar requests are sent.
-    if (!SetPropW(window, SecondaryLayerProperty, owner)) return;
-    if (!(style & WS_EX_LAYERED)) SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED);
-    BYTE alpha{};
-    DWORD flags{};
-    if (GetLayeredWindowAttributes(window, nullptr, &alpha, &flags) && alpha == 0 && (flags & LWA_ALPHA)) return;
-    if (!SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA)) {
-        SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
-        RemovePropW(window, SecondaryLayerProperty);
-    }
+bool isPrimaryShellBar(HWND window) {
+    wchar_t name[40]{};
+    return GetClassNameW(window, name, ARRAYSIZE(name)) > 0 && wcscmp(name, L"Shell_TrayWnd") == 0;
 }
 
-void hidePrimarySurface(HWND window, HANDLE owner) {
-    wchar_t name[40]{};
-    if (!GetClassNameW(window, name, ARRAYSIZE(name)) || wcscmp(name, L"Shell_TrayWnd") != 0) return;
-    if (!GetPropW(window, PrimaryRgnProperty)) {
+bool barNeedsHide(HWND window, HANDLE owner) {
+    if (!window || !IsWindow(window)) return false;
+    if (!IsWindowVisible(window)) return true;
+    if (GetPropW(window, Property) != owner) return true;
+    RECT rgnBox{};
+    if (GetWindowRgnBox(window, &rgnBox) != NULLREGION) return true;
+    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if ((style & WS_EX_TRANSPARENT) == 0) return true;
+    if ((style & kNoRedirExStyle) == 0) {
+        if ((style & WS_EX_LAYERED) == 0) return true;
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (!GetLayeredWindowAttributes(window, nullptr, &alpha, &flags) || !(flags & LWA_ALPHA) || alpha != 0)
+            return true;
+    }
+    return false;
+}
+
+// Visually and interactively hide Shell_TrayWnd / Shell_SecondaryTrayWnd WITHOUT calling SW_HIDE.
+// Keeping WS_VISIBLE set ensures IsWindowVisible(FindWindowW(L"Shell_TrayWnd", nullptr)) and
+// IsWindowVisible(TrayNotifyWnd) remain TRUE, preventing apps that poll for a visible taskbar at
+// startup (e.g. Kaspersky VPN/Security, tray-first utilities) from stalling until Vetra exits.
+void hideBarSurface(HWND window, HANDLE owner) {
+    if (!shellBar(window)) return;
+    RECT rgnBox{};
+    if (GetWindowRgnBox(window, &rgnBox) != NULLREGION || !GetPropW(window, PrimaryRgnProperty)) {
         if (HRGN empty = CreateRectRgn(0, 0, 0, 0)) {
-            if (SetWindowRgn(window, empty, FALSE)) SetPropW(window, PrimaryRgnProperty, owner);
+            if (SetWindowRgn(window, empty, TRUE)) SetPropW(window, PrimaryRgnProperty, owner);
             else DeleteObject(empty);
         }
     }
-    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    constexpr LONG_PTR kNoRedir = 0x00200000L;
-    const bool ownLayer = GetPropW(window, PrimaryLayerProperty) != nullptr;
-    if ((style & kNoRedir) != 0 || ((style & WS_EX_LAYERED) && !ownLayer)) return;
-    if (!SetPropW(window, PrimaryLayerProperty, owner)) return;
-    if (!(style & WS_EX_LAYERED)) SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED);
+    auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (!(style & WS_EX_TRANSPARENT)) {
+        if (SetPropW(window, BarTransparentProperty, owner)) {
+            style |= WS_EX_TRANSPARENT;
+            SetWindowLongPtrW(window, GWL_EXSTYLE, style);
+        }
+    }
+    const wchar_t* layerProp = isPrimaryShellBar(window) ? PrimaryLayerProperty : SecondaryLayerProperty;
+    const bool ownLayer = GetPropW(window, layerProp) != nullptr;
+    if ((style & kNoRedirExStyle) != 0 || ((style & WS_EX_LAYERED) && !ownLayer)) return;
+    if (!SetPropW(window, layerProp, owner)) return;
+    if (!(style & WS_EX_LAYERED)) {
+        style |= WS_EX_LAYERED;
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style);
+    }
     BYTE alpha{};
     DWORD flags{};
     if (GetLayeredWindowAttributes(window, nullptr, &alpha, &flags) && alpha == 0 && (flags & LWA_ALPHA)) return;
     if (!SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA)) {
-        SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
-        RemovePropW(window, PrimaryLayerProperty);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, GetWindowLongPtrW(window, GWL_EXSTYLE) & ~WS_EX_LAYERED);
+        RemovePropW(window, layerProp);
     }
 }
 
-void restorePrimarySurface(HWND window) {
+void restoreBarSurface(HWND window) {
+    bool changed = false;
     if (RemovePropW(window, PrimaryRgnProperty)) {
         SetWindowRgn(window, nullptr, TRUE);
+        changed = true;
+    } else {
+        RECT rgnBox{};
+        if (GetWindowRgnBox(window, &rgnBox) == NULLREGION) {
+            SetWindowRgn(window, nullptr, TRUE);
+            changed = true;
+        }
     }
-    if (RemovePropW(window, PrimaryLayerProperty)) {
+    if (RemovePropW(window, BarTransparentProperty)) {
+        const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if (style & WS_EX_TRANSPARENT) {
+            SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_TRANSPARENT);
+            changed = true;
+        }
+    }
+    const bool removedPrimary = RemovePropW(window, PrimaryLayerProperty) != nullptr;
+    const bool removedSecondary = RemovePropW(window, SecondaryLayerProperty) != nullptr;
+    if (removedPrimary || removedSecondary) {
         SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
         const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+        changed = true;
+    }
+    if (changed) {
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
     }
 }
 
@@ -163,11 +205,10 @@ BOOL CALLBACK hideBar(HWND window, LPARAM owner) {
     auto marker = reinterpret_cast<HANDLE>(owner);
     if (GetPropW(window, LegacyProperty)) RemovePropW(window, LegacyProperty);
     const HANDLE current = GetPropW(window, Property);
-    const bool visible = IsWindowVisible(window) != FALSE;
     const bool unowned = !current || (current != marker && ownerExited(current));
     if (current != marker && (!unowned || !SetPropW(window, Property, marker))) return TRUE;
-    hideSecondarySurface(window, marker);
-    if (visible) ShowWindowAsync(window, SW_HIDE);
+    hideBarSurface(window, marker);
+    if (!IsWindowVisible(window)) ShowWindowAsync(window, SW_SHOWNOACTIVATE);
     return TRUE;
 }
 
@@ -178,14 +219,12 @@ BOOL CALLBACK restoreBar(HWND window, LPARAM owner) {
     if (!owner || current == reinterpret_cast<HANDLE>(owner) || !current || ownerExited(current) || legacy) {
         if (current) RemovePropW(window, Property);
         if (legacy) RemovePropW(window, LegacyProperty);
-        if (RemovePropW(window, SecondaryLayerProperty)) {
-            const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-            SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
-        }
-        restorePrimarySurface(window);
+        restoreBarSurface(window);
         ShowWindow(window, SW_SHOW);
         ShowWindowAsync(window, SW_SHOW);
-        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
     }
     return TRUE;
 }
@@ -205,7 +244,10 @@ bool ShellTaskbar::start(bool deferAutohide) {
         originalState = static_cast<UINT>(reinterpret_cast<uintptr_t>(savedProp) - 1);
     } else {
         const bool wasHiddenByDock = primaryBar && (!IsWindowVisible(primaryBar) ||
-            GetPropW(primaryBar, Property) != nullptr || GetPropW(primaryBar, LegacyProperty) != nullptr);
+            GetPropW(primaryBar, Property) != nullptr || GetPropW(primaryBar, LegacyProperty) != nullptr ||
+            GetPropW(primaryBar, PrimaryRgnProperty) != nullptr ||
+            GetPropW(primaryBar, PrimaryLayerProperty) != nullptr ||
+            GetPropW(primaryBar, BarTransparentProperty) != nullptr);
         originalState = taskbarState();
         if (wasHiddenByDock) originalState &= ~ABS_AUTOHIDE;
         if (primaryBar) SetPropW(primaryBar, OrigStateProperty,
@@ -269,16 +311,17 @@ void ShellTaskbar::applyAutohide() {
 void ShellTaskbar::hide(bool force) const {
     if (!guarded) return;
     if (!force) {
-        bool anyVisible = false;
-        if (const HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr); primary && IsWindowVisible(primary))
-            anyVisible = true;
-        if (!anyVisible) {
+        const HANDLE selfMarker = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentProcessId()));
+        bool needsApply = false;
+        if (const HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr); primary && barNeedsHide(primary, selfMarker))
+            needsApply = true;
+        if (!needsApply) {
             HWND secondary = nullptr;
             while ((secondary = FindWindowExW(nullptr, secondary, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-                if (IsWindowVisible(secondary)) { anyVisible = true; break; }
+                if (barNeedsHide(secondary, selfMarker)) { needsApply = true; break; }
             }
         }
-        if (!anyVisible) return;
+        if (!needsApply) return;
     }
     EnumWindows(hideBar, GetCurrentProcessId());
 }
@@ -287,8 +330,8 @@ void ShellTaskbar::revealPrimary(bool silent) const {
     const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     const HANDLE selfMarker = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentProcessId()));
     if (guarded && taskbar && GetPropW(taskbar, Property) == selfMarker) {
-        if (silent) hidePrimarySurface(taskbar, selfMarker);
-        else restorePrimarySurface(taskbar);
+        if (silent) hideBarSurface(taskbar, selfMarker);
+        else restoreBarSurface(taskbar);
         ShowWindowAsync(taskbar, SW_SHOWNOACTIVATE);
     }
 }
@@ -319,7 +362,10 @@ void ShellTaskbar::restoreIfOrphaned() {
     const HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
     const bool orphaned = primary && (!IsWindowVisible(primary) ||
         GetPropW(primary, Property) != nullptr || GetPropW(primary, LegacyProperty) != nullptr ||
-        GetPropW(primary, OrigStateProperty) != nullptr);
+        GetPropW(primary, OrigStateProperty) != nullptr ||
+        GetPropW(primary, PrimaryRgnProperty) != nullptr ||
+        GetPropW(primary, PrimaryLayerProperty) != nullptr ||
+        GetPropW(primary, BarTransparentProperty) != nullptr);
     if (!orphaned) return;
     UINT targetState = taskbarState() & ~ABS_AUTOHIDE;
     if (const HANDLE savedProp = GetPropW(primary, OrigStateProperty)) {
