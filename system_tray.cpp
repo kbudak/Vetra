@@ -6,6 +6,7 @@
 #include <oleacc.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <tlhelp32.h>
 #include <string_view>
 #include <wrl/client.h>
 #include <algorithm>
@@ -1150,6 +1151,7 @@ Text fileStemLower(const Text& path) {
 struct NotifyIconEntry {
     Text subKey;
     Text tip;
+    Text tipKey;
     Text exePath;
     Text exeStemLower;
     bool exeExists = false;
@@ -1190,6 +1192,8 @@ NotifyPngBlob readNotifyIconPng(const Text& subKey) {
     return out;
 }
 
+Text trayNameKey(const Text& name);
+
 std::vector<NotifyIconEntry> loadNotifyIconRegistry() {
     std::vector<NotifyIconEntry> entries;
     HKEY root = nullptr;
@@ -1211,6 +1215,7 @@ std::vector<NotifyIconEntry> loadNotifyIconRegistry() {
         DWORD tipBytes = sizeof(regTip);
         if (RegGetValueW(sub, nullptr, L"InitialTooltip", RRF_RT_REG_SZ, nullptr, regTip, &tipBytes) == ERROR_SUCCESS && regTip[0]) {
             e.tip = regTip;
+            e.tipKey = trayNameKey(e.tip);
         }
         wchar_t regExe[2048]{};
         DWORD exeBytes = sizeof(regExe);
@@ -1375,7 +1380,7 @@ const NotifyIconEntry* matchNotifyRegistry(const std::vector<NotifyIconEntry>& e
     for (const auto& entry : entries) {
         if (!entry.exeExists) continue;
         const auto& stem = entry.exeStemLower;
-        const Text regTip = trayNameKey(entry.tip);
+        const auto& regTip = entry.tipKey;
         int rank = 0;
         if (key == regTip) rank = 4;
         else if (key == stem) rank = 3;
@@ -1421,7 +1426,16 @@ void appendUniqueTrayItem(std::vector<TrayItem>& items, TrayItem item) {
 std::shared_ptr<Gdiplus::Bitmap> resolveTrayIcon(const Text& name, HICON vetraIcon,
                                                const NotifyIconEntry* entry,
                                                const std::shared_ptr<Gdiplus::Bitmap>& captured = {}) {
-    if (trayNameKey(name) == L"vetra" && vetraIcon) return bitmapFromHIcon(vetraIcon);
+    if (trayNameKey(name) == L"vetra" && vetraIcon) {
+        static std::mutex vetraIconMu;
+        static HICON cachedHandle = nullptr;
+        static std::shared_ptr<Gdiplus::Bitmap> cachedBmp;
+        std::lock_guard lock(vetraIconMu);
+        if (cachedHandle == vetraIcon && cachedBmp) return cachedBmp;
+        cachedBmp = bitmapFromHIcon(vetraIcon);
+        cachedHandle = vetraIcon;
+        return cachedBmp;
+    }
     if (!entry) return captured;
 
     const bool dynamic = isDynamicStatusTrayIcon(name, entry);
@@ -1611,7 +1625,8 @@ std::vector<OverflowButton> collectOverflowButtonsWithUia(IUIAutomation* automat
     return items;
 }
 
-std::vector<OverflowButton> collectPromotedTaskbarButtonsWithUia(IUIAutomation* automation, HWND taskbar) {
+std::vector<OverflowButton> collectPromotedTaskbarButtonsWithUia(IUIAutomation* automation, HWND taskbar,
+                                                                 ComPtr<IUIAutomationElement>* outChevron = nullptr) {
     std::vector<OverflowButton> items;
     if (!taskbar || !automation) return items;
 
@@ -1672,9 +1687,13 @@ std::vector<OverflowButton> collectPromotedTaskbarButtonsWithUia(IUIAutomation* 
             const Text cls = readCachedStringProp(el.Get(), UIA_ClassNamePropertyId);
 
             const bool hasBounds = rc.right > rc.left && rc.bottom > rc.top;
+            const bool isChevron = isChevronText(name.c_str()) || isChevronText(autoId.c_str()) ||
+                wcscmp(cls.c_str(), L"SystemTray.ChevronButton") == 0;
+            if (isChevron && outChevron && (!*outChevron || hasBounds)) {
+                *outChevron = el;
+            }
             if (hasBounds) {
-                if (isChevronText(name.c_str()) || isChevronText(autoId.c_str()) ||
-                    wcscmp(cls.c_str(), L"SystemTray.ChevronButton") == 0) {
+                if (isChevron) {
                     chevronLeft = std::max(chevronLeft, rc.left);
                 } else if (containsCI(cls.c_str(), L"OmniButton") ||
                            containsCI(cls.c_str(), L"Language") ||
@@ -1725,27 +1744,23 @@ ComPtr<IUIAutomationScrollPattern> findOverflowVerticalScroller(IUIAutomation* a
     if (FAILED(automation->CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, trueVal, &cond)) || !cond)
         return nullptr;
 
-    std::vector<HWND> roots;
-    if (const HWND bridge = FindWindowExW(overflow, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr))
-        roots.push_back(bridge);
-    roots.push_back(overflow);
-
-    for (HWND target : roots) {
-        ComPtr<IUIAutomationElement> root;
-        if (FAILED(automation->ElementFromHandle(target, &root)) || !root) continue;
-        ComPtr<IUIAutomationElementArray> scrollers;
-        if (FAILED(root->FindAll(TreeScope_Descendants, cond.Get(), &scrollers)) || !scrollers) continue;
-        int n = 0;
-        scrollers->get_Length(&n);
-        for (int i = 0; i < n; ++i) {
-            ComPtr<IUIAutomationElement> el;
-            if (FAILED(scrollers->GetElement(i, &el)) || !el) continue;
-            ComPtr<IUIAutomationScrollPattern> sp;
-            if (SUCCEEDED(el->GetCurrentPatternAs(UIA_ScrollPatternId, IID_PPV_ARGS(&sp))) && sp) {
-                BOOL vScrollable = FALSE;
-                if (SUCCEEDED(sp->get_CurrentVerticallyScrollable(&vScrollable)) && vScrollable)
-                    return sp;
-            }
+    // Scan only the XAML DesktopWindowContentBridge when present (all Win11 overflow controls live inside it).
+    const HWND target = FindWindowExW(overflow, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
+    const HWND rootHwnd = target ? target : overflow;
+    ComPtr<IUIAutomationElement> root;
+    if (FAILED(automation->ElementFromHandle(rootHwnd, &root)) || !root) return nullptr;
+    ComPtr<IUIAutomationElementArray> scrollers;
+    if (FAILED(root->FindAll(TreeScope_Descendants, cond.Get(), &scrollers)) || !scrollers) return nullptr;
+    int n = 0;
+    scrollers->get_Length(&n);
+    for (int i = 0; i < n; ++i) {
+        ComPtr<IUIAutomationElement> el;
+        if (FAILED(scrollers->GetElement(i, &el)) || !el) continue;
+        ComPtr<IUIAutomationScrollPattern> sp;
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_ScrollPatternId, IID_PPV_ARGS(&sp))) && sp) {
+            BOOL vScrollable = FALSE;
+            if (SUCCEEDED(sp->get_CurrentVerticallyScrollable(&vScrollable)) && vScrollable)
+                return sp;
         }
     }
     return nullptr;
@@ -1791,7 +1806,8 @@ std::vector<DWORD> renderOverflowPixels(HWND overflow, int ovW, int ovH) {
 }
 
 void captureOverflowIcons(HWND overflow, const std::vector<OverflowButton>& buttons,
-                          std::vector<std::shared_ptr<Gdiplus::Bitmap>>& outIcons) {
+                          std::vector<std::shared_ptr<Gdiplus::Bitmap>>& outIcons,
+                          const std::vector<bool>* needMask = nullptr) {
     RECT ovRect{};
     if (!GetWindowRect(overflow, &ovRect)) return;
     const int ovW = ovRect.right - ovRect.left;
@@ -1820,6 +1836,7 @@ void captureOverflowIcons(HWND overflow, const std::vector<OverflowButton>& butt
     if (pixels.empty()) return;
     outIcons.assign(buttons.size(), nullptr);
     for (size_t idx = 0; idx < buttons.size(); ++idx) {
+        if (needMask && idx < needMask->size() && !(*needMask)[idx]) continue;
         const RECT& rc = buttons[idx].rect;
         const int rawBx = std::max<int>(0, rc.left - ovRect.left);
         const int rawBy = std::max<int>(0, rc.top - ovRect.top);
@@ -3507,12 +3524,13 @@ bool postTrayContextClick(HWND host, const RECT& rect, bool contextMessage = fal
         PostMessageW(receiver, WM_RBUTTONUP, 0, packed);
 }
 
-std::vector<OverflowButton> collectSettledOverflowButtons(IUIAutomation* uia, HWND overflow, uint64_t seq) {
+std::vector<OverflowButton> collectSettledOverflowButtons(IUIAutomation* uia, HWND overflow, uint64_t seq,
+                                                          size_t expectedCount = 0) {
     const auto started = GetTickCount64();
     std::vector<OverflowButton> best;
     int stable = 0;
-    // Explorer exposes rows incrementally while the overflow opens. The first nonempty snapshot
-    // can contain only the first row, with no scroll pattern available yet.
+    // Explorer exposes rows incrementally while the overflow opens. Once we already know the icon count
+    // from a prior capture, we can finish on the first stable pass (~20ms) instead of waiting 155-300ms.
     for (int pass = 0; pass < 12 && !jobCancelled(seq); ++pass) {
         auto buttons = collectOverflowButtonsWithUia(uia, overflow);
         const bool same = !buttons.empty() && buttons.size() == best.size() &&
@@ -3522,8 +3540,9 @@ std::vector<OverflowButton> collectSettledOverflowButtons(IUIAutomation* uia, HW
         stable = same ? stable + 1 : 0;
         if (buttons.size() >= best.size()) best = std::move(buttons);
         const auto elapsed = GetTickCount64() - started;
-        if ((stable >= 3 && elapsed >= 155) || elapsed >= 300) break;
-        waitInterruptible(24, seq);
+        if (expectedCount > 0 && best.size() >= expectedCount && stable >= 1) break;
+        if ((stable >= 2 && elapsed >= 50) || elapsed >= 180) break;
+        waitInterruptible(10, seq);
     }
     return best;
 }
@@ -3600,21 +3619,33 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
         bool revealed = false;
         revealTrayTaskbar(taskbar, seq, revealed);
         std::vector<OverflowButton> promoted;
-        if (!jobCancelled(seq)) promoted = collectPromotedTaskbarButtonsWithUia(uia, taskbar);
+        ComPtr<IUIAutomationElement> foundChevron;
+        if (!jobCancelled(seq)) promoted = collectPromotedTaskbarButtonsWithUia(uia, taskbar, &foundChevron);
+        if (foundChevron) {
+            cachedTaskbar = taskbar;
+            cachedChevron = std::move(foundChevron);
+        }
         HWND overflow = ensureOverflowOpen(uia, taskbar, cachedChevron, cachedTaskbar, ovReadyEv, seq, revealed);
 
         const auto registry = cachedNotifyIconRegistry();
         const auto appendButtons = [&](const std::vector<OverflowButton>& buttons, HWND captureWindow) {
+            std::vector<const NotifyIconEntry*> matched(buttons.size(), nullptr);
+            std::vector<bool> needMask(buttons.size(), false);
+            bool anyNeedCapture = false;
+            for (size_t i = 0; i < buttons.size(); ++i) {
+                matched[i] = matchNotifyRegistry(registry, buttons[i].name);
+                if (captureWindow && (!matched[i] || isDynamicStatusTrayIcon(buttons[i].name, matched[i]))) {
+                    needMask[i] = true;
+                    anyNeedCapture = true;
+                }
+            }
             std::vector<std::shared_ptr<Gdiplus::Bitmap>> images;
-            if (captureWindow && std::any_of(buttons.begin(), buttons.end(), [&](const OverflowButton& button) {
-                const auto* entry = matchNotifyRegistry(registry, button.name);
-                return !entry || isDynamicStatusTrayIcon(button.name, entry);
-            })) {
-                captureOverflowIcons(captureWindow, buttons, images);
+            if (anyNeedCapture) {
+                captureOverflowIcons(captureWindow, buttons, images, &needMask);
             }
             for (size_t i = 0; i < buttons.size() && !jobCancelled(seq); ++i) {
                 const auto& button = buttons[i];
-                const auto* entry = matchNotifyRegistry(registry, button.name);
+                const auto* entry = matched[i];
                 auto icon = resolveTrayIcon(button.name, job.vetraIcon, entry,
                     i < images.size() ? images[i] : nullptr);
                 appendUniqueTrayItem(res.items, {button.name, std::move(icon), nullptr, 0, 0,
@@ -3622,23 +3653,40 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
             }
         };
 
+        static size_t sLastOverflowCount = 0;
         if (overflow && !jobCancelled(seq)) {
-            const auto buttons = collectSettledOverflowButtons(uia, overflow, seq);
+            const auto buttons = collectSettledOverflowButtons(uia, overflow, seq, job.forceReload ? 0 : sLastOverflowCount);
+            if (!buttons.empty()) sLastOverflowCount = buttons.size();
             ComPtr<IUIAutomationScrollPattern> scroller;
-            if (!buttons.empty() && !jobCancelled(seq)) scroller = findOverflowVerticalScroller(uia, overflow);
+            // Win11 overflow grid never scrolls with fewer than 8 icons; skip the extra UIA scroller walk.
+            if (buttons.size() >= 8 && !jobCancelled(seq)) scroller = findOverflowVerticalScroller(uia, overflow);
             if (scroller) {
-                scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0);
-                waitInterruptible(14, seq);
+                appendButtons(buttons, overflow);
+                double current = 0.0;
+                if (SUCCEEDED(scroller->get_CurrentVerticalScrollPercent(&current)) && current > 1.0) {
+                    scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0);
+                    waitInterruptible(12, seq);
+                    appendButtons(collectOverflowButtonsWithUia(uia, overflow), overflow);
+                }
                 for (int step = 0; step < 8 && !jobCancelled(seq); ++step) {
-                    appendButtons(collectSettledOverflowButtons(uia, overflow, seq), overflow);
-                    double current = 100.0;
+                    current = 100.0;
                     if (FAILED(scroller->get_CurrentVerticalScrollPercent(&current)) || current >= 99.0) break;
                     if (FAILED(scroller->Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement))) break;
+                    waitInterruptible(14, seq);
+                    appendButtons(collectOverflowButtonsWithUia(uia, overflow), overflow);
                 }
                 if (!jobCancelled(seq)) scroller->SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0);
             } else if (!jobCancelled(seq)) {
                 appendButtons(buttons, overflow);
             }
+        }
+
+        // Publish icons to the UI thread IMMEDIATELY before dismissing the offscreen overflow window
+        // so the user never waits 100+ ms on Explorer's dismiss animation before seeing the grid!
+        if (!jobCancelled(seq)) {
+            appendButtons(promoted, nullptr);
+            res.ok = !res.items.empty();
+            publishTrayResult(job, seq, std::move(res));
         }
 
         // If user clicked an icon right away, leave the already-open overflow for the follow-up job!
@@ -3648,12 +3696,6 @@ void executeTrayWorkerJob(const TrayJob& job, uint64_t seq, IUIAutomation* uia,
         if (revealed && IsWindowVisible(taskbar)) ShowWindowAsync(taskbar, SW_HIDE);
         gGuardHideTaskbar.store(false, std::memory_order_relaxed);
         if (!hasPendingFollowupJob()) setTrayGuardMode(0, false, false);
-
-        if (!jobCancelled(seq)) {
-            appendButtons(promoted, nullptr);
-            res.ok = !res.items.empty();
-            publishTrayResult(job, seq, std::move(res));
-        }
         return;
     }
 
@@ -4318,15 +4360,45 @@ void Dock::prewarmTrayCaches() {
     if (trayWarmupDone) return;
     trayWarmupDone = true;
     const auto stop = extra.proStop;
+    const HICON vetraIcon = appIcon;
 
-    postBgTask([stop]() {
+    postBgTask([stop, vetraIcon]() {
         ScopedBackgroundPriority bgPriority;
         if (stop && stop->load()) return;
-        // Pre-start the serialized TrayWorker on this background pool thread so even the first
-        // hidden-tray click never calls CreateThread() on the UI thread.
+        // Pre-start both TrayWorker and TrayGuard on this background pool thread so even the first
+        // hidden-tray click never calls CreateThread() or waits for COM/UIA init on the UI thread.
         ensureTrayWorkerStarted();
+        ensureTrayGuardStarted();
 
-        cachedNotifyIconRegistry();
+        const auto regEntries = cachedNotifyIconRegistry();
+        if ((stop && stop->load()) || regEntries.empty()) return;
+
+        // Collect stems of currently running processes so we pre-extract ONLY active tray apps' HD icons
+        // (zero wasted disk I/O for uninstalled/inactive apps, 100% RAM cache hits on first ^ click!).
+        std::unordered_set<Text> runningStems;
+        if (HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{sizeof(pe)};
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    runningStems.insert(fileStemLower(pe.szExeFile));
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        if (stop && stop->load()) return;
+
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (vetraIcon) resolveTrayIcon(L"Vetra", vetraIcon, nullptr);
+        std::unordered_set<Text> warmedKeys;
+        for (const auto& entry : regEntries) {
+            if (stop && stop->load()) break;
+            if (!entry.exeExists || entry.exeStemLower.empty()) continue;
+            if (!runningStems.contains(entry.exeStemLower)) continue;
+            if (isDynamicStatusTrayIcon(entry.tip, &entry)) continue;
+            if (!warmedKeys.insert(entry.subKey + L"|" + entry.exePath).second) continue;
+            resolveTrayIcon(entry.tip.empty() ? entry.exeStemLower : entry.tip, vetraIcon, &entry);
+        }
+        if (SUCCEEDED(comHr)) CoUninitialize();
     }, true);
 }
 

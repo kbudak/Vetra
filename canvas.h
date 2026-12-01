@@ -56,6 +56,7 @@ struct Draw {
         std::weak_ptr<Gdiplus::Bitmap> source;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         bool light = false;
+        uint64_t stamp = 0;
     };
     struct GradientEntry {
         uint32_t first = 0, last = 0;

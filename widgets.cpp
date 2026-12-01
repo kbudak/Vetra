@@ -26,6 +26,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include "dock.h"
 
@@ -713,23 +714,30 @@ int Dock::refreshOpenWindows() {
     };
     const auto oldRunning = runningHwnds();
 
+    std::unordered_map<HWND, size_t> discIndex;
+    discIndex.reserve(discovered.size() * 2 + 1);
+    for (size_t i = 0; i < discovered.size(); ++i) discIndex.emplace(discovered[i].handle, i);
+
     std::vector<OpenWindow> ordered;
     ordered.reserve(discovered.size());
+    std::unordered_set<HWND> seenOrdered;
+    seenOrdered.reserve(discovered.size() * 2 + 1);
 
     // Keep existing windows in their stable dock order
     for (const auto& prev : extra.windows) {
-        auto it = std::find_if(discovered.begin(), discovered.end(), [&](const OpenWindow& w) { return w.handle == prev.handle; });
-        if (it != discovered.end()) {
+        const auto it = discIndex.find(prev.handle);
+        if (it != discIndex.end()) {
             OpenWindow item = prev;
-            item.title = it->title;
+            item.title = discovered[it->second].title;
             item.active = (item.handle == fg);
+            seenOrdered.insert(item.handle);
             ordered.push_back(std::move(item));
         }
     }
     const size_t newWindowStart = ordered.size();
     // Append newly opened windows at the end
     for (auto& w : discovered) {
-        if (std::none_of(ordered.begin(), ordered.end(), [&](const OpenWindow& existing) { return existing.handle == w.handle; })) {
+        if (seenOrdered.insert(w.handle).second) {
             w.active = (w.handle == fg);
             w.iconRequestId = extra.nextWindowIconId++;
             w.app = windowApp(w.handle, false);
@@ -1022,6 +1030,12 @@ static void audio(ExtraWidgets& e, int by, bool toggle, float setScalar = -1.f) 
 }
 static Text friendlyProcessName(DWORD pid) {
     if (!pid) return {};
+    static std::mutex pidNameMu;
+    static std::unordered_map<DWORD, Text> pidNameCache;
+    {
+        std::lock_guard lock(pidNameMu);
+        if (const auto it = pidNameCache.find(pid); it != pidNameCache.end()) return it->second;
+    }
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) return {};
     wchar_t path[1024]{};
@@ -1034,6 +1048,11 @@ static Text friendlyProcessName(DWORD pid) {
         if (!name.empty()) name[0] = static_cast<wchar_t>(std::towupper(name[0]));
     }
     CloseHandle(proc);
+    if (!name.empty()) {
+        std::lock_guard lock(pidNameMu);
+        if (pidNameCache.size() > 128) pidNameCache.clear();
+        pidNameCache[pid] = name;
+    }
     return name;
 }
 
@@ -1110,7 +1129,8 @@ void Dock::sampleMicrophone(bool toggle, bool refresh) {
         return;
     }
     const auto stamp = GetTickCount64();
-    if (!toggle && !refresh && extra.lastMicPollAt && stamp - extra.lastMicPollAt < 2000) return;
+    const ULONGLONG minInterval = (page == MicControl || !extra.micActiveApps.empty()) ? 2000ULL : 3500ULL;
+    if (!toggle && !refresh && extra.lastMicPollAt && stamp - extra.lastMicPollAt < minInterval) return;
     extra.lastMicPollAt = stamp;
     const HWND notify = hwnd;
     const auto stop = extra.proStop;
@@ -1516,37 +1536,80 @@ Text formatNotifTime(int64_t fileTimeVal) {
 
 Text resolveNotifAppName(const Text& aumid) {
     if (aumid.empty()) return L"Windows";
+    static std::mutex notifNameMu;
+    static std::unordered_map<Text, Text> notifNameCache;
+    {
+        std::lock_guard lock(notifNameMu);
+        if (const auto it = notifNameCache.find(aumid); it != notifNameCache.end()) return it->second;
+    }
+    Text resolved;
     ComPtr<IShellItem> item;
     const Text shellPath = L"shell:AppsFolder\\" + aumid;
     if (SUCCEEDED(SHCreateItemFromParsingName(shellPath.c_str(), nullptr, IID_PPV_ARGS(&item))) && item) {
         PWSTR name{};
         if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)) && name) {
-            Text out = name;
+            resolved = name;
             CoTaskMemFree(name);
-            if (!out.empty()) return out;
         }
     }
-    Text clean = aumid;
-    const size_t bang = clean.find(L'!');
-    if (bang != Text::npos) clean.resize(bang);
-    const size_t us = clean.find(L'_');
-    if (us != Text::npos) clean.resize(us);
-    const size_t dot = clean.rfind(L'.');
-    if (dot != Text::npos && dot + 1 < clean.size()) clean = clean.substr(dot + 1);
-    const size_t slash = clean.find_last_of(L"\\/");
-    if (slash != Text::npos && slash + 1 < clean.size()) clean = clean.substr(slash + 1);
-    if (clean.ends_with(L".exe") || clean.ends_with(L".EXE")) clean.resize(clean.size() - 4);
-    if (clean.empty()) return L"Windows";
-    if (clean.find(L"WhatsApp") != Text::npos) return L"WhatsApp";
-    return clean;
+    if (resolved.empty()) {
+        Text clean = aumid;
+        const size_t bang = clean.find(L'!');
+        if (bang != Text::npos) clean.resize(bang);
+        const size_t us = clean.find(L'_');
+        if (us != Text::npos) clean.resize(us);
+        const size_t dot = clean.rfind(L'.');
+        if (dot != Text::npos && dot + 1 < clean.size()) clean = clean.substr(dot + 1);
+        const size_t slash = clean.find_last_of(L"\\/");
+        if (slash != Text::npos && slash + 1 < clean.size()) clean = clean.substr(slash + 1);
+        if (clean.ends_with(L".exe") || clean.ends_with(L".EXE")) clean.resize(clean.size() - 4);
+        if (clean.empty()) resolved = L"Windows";
+        else if (clean.find(L"WhatsApp") != Text::npos) resolved = L"WhatsApp";
+        else resolved = std::move(clean);
+    }
+    {
+        std::lock_guard lock(notifNameMu);
+        if (notifNameCache.size() > 256) notifNameCache.clear();
+        notifNameCache[aumid] = resolved;
+    }
+    return resolved;
+}
+
+struct NotifFileStamp {
+    ULONGLONG dbWrite = 0, dbSize = 0, walWrite = 0, walSize = 0;
+    bool operator==(const NotifFileStamp&) const = default;
+};
+
+NotifFileStamp readNotifDbStamp(const Text& base) {
+    NotifFileStamp s{};
+    auto statFile = [](const Text& path, ULONGLONG& outWrite, ULONGLONG& outSize) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+            outWrite = (static_cast<ULONGLONG>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+            outSize = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        }
+    };
+    statFile(base, s.dbWrite, s.dbSize);
+    statFile(base + L"-wal", s.walWrite, s.walSize);
+    return s;
 }
 
 std::vector<WinNotification> readWindowsNotificationsSync() {
+    static std::mutex notifCacheMu;
+    static bool notifCacheValid = false;
+    static NotifFileStamp notifCacheStamp{};
+    static std::vector<WinNotification> notifCacheList;
+
     std::vector<WinNotification> result;
     wchar_t localApp[MAX_PATH]{};
     if (!GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, ARRAYSIZE(localApp))) return result;
     const Text srcBase = Text(localApp) + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
-    if (GetFileAttributesW(srcBase.c_str()) == INVALID_FILE_ATTRIBUTES) return result;
+    const NotifFileStamp stamp = readNotifDbStamp(srcBase);
+    if (!stamp.dbWrite && !stamp.dbSize) return result;
+    {
+        std::lock_guard lock(notifCacheMu);
+        if (notifCacheValid && notifCacheStamp == stamp) return notifCacheList;
+    }
 
     wchar_t tmpDir[MAX_PATH]{};
     if (!GetTempPathW(ARRAYSIZE(tmpDir), tmpDir)) return result;
@@ -1626,6 +1689,12 @@ std::vector<WinNotification> readWindowsNotificationsSync() {
     DeleteFileW(dstBase.c_str());
     DeleteFileW((dstBase + L"-wal").c_str());
     DeleteFileW((dstBase + L"-shm").c_str());
+    {
+        std::lock_guard lock(notifCacheMu);
+        notifCacheStamp = stamp;
+        notifCacheList = result;
+        notifCacheValid = true;
+    }
     return result;
 }
 }

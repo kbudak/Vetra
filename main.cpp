@@ -748,7 +748,7 @@ void Dock::completeDeferredStartup() {
     }
     tray(true);
     sampleExtras(true);
-    SetTimer(hwnd, WarmupTick, 900, nullptr);
+    SetTimer(hwnd, WarmupTick, 350, nullptr);
 }
 
 bool Dock::initialize() {

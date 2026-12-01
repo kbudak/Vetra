@@ -39,6 +39,15 @@ ID2D1PathGeometry* gRainCloudGeo = nullptr;
 ID2D1PathGeometry* gPlaySolidGeo = nullptr;
 ID2D1PathGeometry* gSkipSolidGeo = nullptr;
 
+struct RimProgEntry {
+    int wQ = 0, hQ = 0, rQ = 0, pQ = 0;
+    ID2D1PathGeometry* geo = nullptr;
+    uint64_t stamp = 0;
+};
+constexpr size_t RimProgCacheSize = 16;
+RimProgEntry gRimProgCache[RimProgCacheSize]{};
+uint64_t gRimProgClock = 0;
+
 struct ArcGeoEntry {
     int rxQ = 0, ryQ = 0, startQ = 0, sweepQ = 0;
     ID2D1PathGeometry* geo = nullptr;
@@ -87,6 +96,11 @@ void clearStaticCaches() {
     for (auto& entry : gSmoothCache) {
         drop(entry.geo);
         entry.wq = entry.hq = entry.rq = 0;
+        entry.stamp = 0;
+    }
+    for (auto& entry : gRimProgCache) {
+        drop(entry.geo);
+        entry.wQ = entry.hQ = entry.rQ = entry.pQ = 0;
         entry.stamp = 0;
     }
     for (auto& entry : gArcCache) {
@@ -897,48 +911,81 @@ void Draw::circle(float x, float y, float radius, Color c, bool solid, float str
     else target->DrawEllipse(ellipse, brush, stroke);
 }
 void Draw::rimProgress(Box b, float radius, float portion, Color color, float stroke) {
-    if (portion <= 0.f || width(b) <= 0.f || height(b) <= 0.f) return;
-    radius = std::min({radius, width(b) / 2, height(b) / 2});
-    constexpr float quarter = 1.5707963268f;
-    const float corner = quarter * radius;
-    const float length = 2 * (width(b) + height(b) - 4 * radius) + 4 * corner;
-    float left = length * std::min(1.f, portion);
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
-    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(factory->CreatePathGeometry(&geometry)) || FAILED(geometry->Open(&sink))) return;
-    D2D1_POINT_2F point{(b.left + b.right) / 2, b.top};
-    sink->BeginFigure(point, D2D1_FIGURE_BEGIN_HOLLOW);
-    const auto straight = [&](float x, float y) {
-        if (left <= 0.f) return;
-        const float distance = std::hypot(x - point.x, y - point.y);
-        if (distance <= 0.f) return;
-        const float fraction = std::min(left / distance, 1.f);
-        point = {point.x + (x - point.x) * fraction, point.y + (y - point.y) * fraction};
-        sink->AddLine(point);
-        left -= distance;
-    };
-    const auto turn = [&](float cx, float cy, float angle) {
-        if (left <= 0.f || corner <= 0.f) return;
-        angle += quarter * std::min(left / corner, 1.f);
-        point = {cx + std::cos(angle) * radius, cy + std::sin(angle) * radius};
-        sink->AddArc(D2D1::ArcSegment(point, D2D1::SizeF(radius, radius), 0.f,
-            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
-        left -= corner;
-    };
-    straight(b.right - radius, b.top);
-    turn(b.right - radius, b.top + radius, -quarter);
-    straight(b.right, b.bottom - radius);
-    turn(b.right - radius, b.bottom - radius, 0.f);
-    straight(b.left + radius, b.bottom);
-    turn(b.left + radius, b.bottom - radius, quarter);
-    straight(b.left, b.top + radius);
-    turn(b.left + radius, b.top + radius, 2 * quarter);
-    straight((b.left + b.right) / 2, b.top);
-    sink->EndFigure(portion >= 1.f ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
-    if (SUCCEEDED(sink->Close())) {
-        brush->SetColor(d2dColor(color));
-        target->DrawGeometry(geometry.Get(), brush, stroke, roundStroke);
+    const float bw = width(b), bh = height(b);
+    if (portion <= 0.f || bw <= 0.f || bh <= 0.f) return;
+    radius = std::min({radius, bw / 2.f, bh / 2.f});
+    const int wQ = static_cast<int>(std::lround(bw * 4.f));
+    const int hQ = static_cast<int>(std::lround(bh * 4.f));
+    const int rQ = static_cast<int>(std::lround(radius * 4.f));
+    const int pQ = static_cast<int>(std::lround(std::min(1.f, portion) * 512.f));
+    ID2D1PathGeometry* hitGeo = nullptr;
+    size_t victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < RimProgCacheSize; ++i) {
+        auto& e = gRimProgCache[i];
+        if (e.geo && e.wQ == wQ && e.hQ == hQ && e.rQ == rQ && e.pQ == pQ) {
+            e.stamp = ++gRimProgClock;
+            hitGeo = e.geo;
+            break;
+        }
+        if (!e.geo) { victim = i; oldest = 0; }
+        else if (e.stamp < oldest) { oldest = e.stamp; victim = i; }
     }
+    if (!hitGeo) {
+        const float qw = wQ / 4.f, qh = hQ / 4.f, qr = rQ / 4.f, qp = pQ / 512.f;
+        constexpr float quarter = 1.5707963268f;
+        const float corner = quarter * qr;
+        const float length = 2.f * (qw + qh - 4.f * qr) + 4.f * corner;
+        float left = length * qp;
+        ID2D1PathGeometry* geometry{};
+        ID2D1GeometrySink* sink{};
+        if (FAILED(factory->CreatePathGeometry(&geometry)) || FAILED(geometry->Open(&sink))) {
+            drop(geometry);
+            return;
+        }
+        D2D1_POINT_2F point{qw / 2.f, 0.f};
+        sink->BeginFigure(point, D2D1_FIGURE_BEGIN_HOLLOW);
+        const auto straight = [&](float x, float y) {
+            if (left <= 0.f) return;
+            const float distance = std::hypot(x - point.x, y - point.y);
+            if (distance <= 0.f) return;
+            const float fraction = std::min(left / distance, 1.f);
+            point = {point.x + (x - point.x) * fraction, point.y + (y - point.y) * fraction};
+            sink->AddLine(point);
+            left -= distance;
+        };
+        const auto turn = [&](float cx, float cy, float angle) {
+            if (left <= 0.f || corner <= 0.f) return;
+            angle += quarter * std::min(left / corner, 1.f);
+            point = {cx + std::cos(angle) * qr, cy + std::sin(angle) * qr};
+            sink->AddArc(D2D1::ArcSegment(point, D2D1::SizeF(qr, qr), 0.f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            left -= corner;
+        };
+        straight(qw - qr, 0.f);
+        turn(qw - qr, qr, -quarter);
+        straight(qw, qh - qr);
+        turn(qw - qr, qh - qr, 0.f);
+        straight(qr, qh);
+        turn(qr, qh - qr, quarter);
+        straight(0.f, qr);
+        turn(qr, qr, 2.f * quarter);
+        straight(qw / 2.f, 0.f);
+        sink->EndFigure(qp >= 1.f ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+        if (FAILED(sink->Close())) drop(geometry);
+        drop(sink);
+        if (!geometry) return;
+        auto& slot = gRimProgCache[victim];
+        drop(slot.geo);
+        slot = {wQ, hQ, rQ, pQ, geometry, ++gRimProgClock};
+        hitGeo = geometry;
+    }
+    brush->SetColor(d2dColor(color));
+    D2D1::Matrix3x2F prev{};
+    target->GetTransform(&prev);
+    target->SetTransform(D2D1::Matrix3x2F::Translation(b.left, b.top) * prev);
+    target->DrawGeometry(hitGeo, brush, stroke, roundStroke);
+    target->SetTransform(prev);
 }
 
 void Draw::arc(Box b, float start, float sweep, Color color, float stroke) {
@@ -967,12 +1014,12 @@ void Draw::path(std::initializer_list<Vertex> points, Color c, float thickness) 
 void Draw::image(const std::shared_ptr<Gdiplus::Bitmap>& image, Box bounds, bool lightSurface, float opacity) {
     if (!image || opacity <= 0.001f) return;
     const Gdiplus::Bitmap* raw = image.get();
-    const auto cached = std::find_if(images.begin(), images.end(), [&](const auto& entry) {
-        return entry.raw == raw && entry.light == lightSurface && !entry.source.expired();
-    });
-    if (cached != images.end()) {
-        target->DrawBitmap(cached->bitmap.Get(), d2dRect(bounds), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        return;
+    for (auto& entry : images) {
+        if (entry.raw == raw && entry.light == lightSurface && !entry.source.expired()) {
+            entry.stamp = ++brushClock;
+            target->DrawBitmap(entry.bitmap.Get(), d2dRect(bounds), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            return;
+        }
     }
     Gdiplus::BitmapData data{};
     Gdiplus::Rect rect(0, 0, image->GetWidth(), image->GetHeight());
@@ -1009,8 +1056,13 @@ void Draw::image(const std::shared_ptr<Gdiplus::Bitmap>& image, Box bounds, bool
     image->UnlockBits(&data);
     if (bmp) {
         std::erase_if(images, [](const auto& entry) { return entry.source.expired(); });
-        if (images.size() >= 96) images.erase(images.begin());
-        images.push_back({raw, image, std::move(bmp), lightSurface});
+        if (images.size() >= 160) {
+            auto victim = std::min_element(images.begin(), images.end(),
+                [](const auto& a, const auto& b) { return a.stamp < b.stamp; });
+            *victim = {raw, image, std::move(bmp), lightSurface, ++brushClock};
+        } else {
+            images.push_back({raw, image, std::move(bmp), lightSurface, ++brushClock});
+        }
     }
 }
 
