@@ -614,6 +614,7 @@ public:
     void proPanel(Palette p);
     void drawNewWidget(View& view, int id, Box b, Palette p, bool preview, bool editing);
     void drawProWidget(View& view, int id, Box b, Palette p, bool preview, bool editing);
+    void loadCachedAiLimits();
     void sampleProWidgets(bool forceWeb = false);
     bool tickProWidgets(ULONGLONG stamp);
     void editProWidget(int id);

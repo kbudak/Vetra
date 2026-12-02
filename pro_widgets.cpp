@@ -1,6 +1,8 @@
 #include "dock.h"
+#include <appmodel.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <tlhelp32.h>
 #include <winhttp.h>
 #include <wincred.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -381,46 +383,200 @@ int readCpuUtilityPctInternal() {
 Text userProfileDir() { return envDir(L"USERPROFILE"); }
 
 // ---------- 2A. Official Codex app-server CLI JSON-RPC live rate limits ----------
-Text findCodexAppServerCmd() {
-    static std::mutex cacheMu;
-    static Text cachedCmd;
-    static ULONGLONG cachedAt = 0;
-    const ULONGLONG nowTick = GetTickCount64();
-    {
-        std::lock_guard lock(cacheMu);
-        if (cachedAt && nowTick - cachedAt < 300000ULL) return cachedCmd;
-    }
-    Text result;
+std::mutex gCodexCmdCacheMu;
+Text gCodexCachedCmd;
+fs::path gCodexCachedExe;
+ULONGLONG gCodexCachedAt = 0;
+
+void invalidateCodexCmdCache() {
+    std::lock_guard lock(gCodexCmdCacheMu);
+    gCodexCachedCmd.clear();
+    gCodexCachedExe.clear();
+    gCodexCachedAt = 0;
+}
+
+fs::path findCodexMsixBinary() {
     std::error_code ec;
+    fs::path bestExe;
+    fs::file_time_type bestMt{};
+
+    auto considerDir = [&](const fs::path& pkgDir) {
+        if (pkgDir.empty()) return;
+        for (const wchar_t* rel : {L"app\\resources\\codex.exe", L"resources\\codex.exe", L"codex.exe"}) {
+            const fs::path cand = pkgDir / rel;
+            std::error_code cec;
+            if (!fs::is_regular_file(cand, cec) || cec) continue;
+            const auto mt = fs::last_write_time(cand, cec);
+            if (cec) continue;
+            if (bestExe.empty() || mt > bestMt) {
+                bestExe = cand;
+                bestMt = mt;
+            }
+        }
+    };
+
+    auto considerPackageFullName = [&](const wchar_t* fullName) {
+        if (!fullName || !*fullName) return;
+        UINT32 pathLen = 0;
+        if (GetPackagePathByFullName(fullName, &pathLen, nullptr) != ERROR_INSUFFICIENT_BUFFER || pathLen == 0)
+            return;
+        Text pkgPath(pathLen, L'\0');
+        if (GetPackagePathByFullName(fullName, &pathLen, pkgPath.data()) != ERROR_SUCCESS) return;
+        while (!pkgPath.empty() && pkgPath.back() == L'\0') pkgPath.pop_back();
+        considerDir(fs::path(pkgPath));
+    };
+
+    // 1. Official Codex Desktop MSIX package family (works without listing restricted WindowsApps dir)
+    for (const wchar_t* family : {L"OpenAI.Codex_2p2nqsd0c76g0"}) {
+        UINT32 count = 0, bufLen = 0;
+        if (GetPackagesByPackageFamily(family, &count, nullptr, &bufLen, nullptr) == ERROR_INSUFFICIENT_BUFFER &&
+            count > 0 && bufLen > 0) {
+            std::vector<PWSTR> names(count, nullptr);
+            std::vector<wchar_t> buf(bufLen, L'\0');
+            if (GetPackagesByPackageFamily(family, &count, names.data(), &bufLen, buf.data()) == ERROR_SUCCESS) {
+                for (UINT32 i = 0; i < count; ++i) considerPackageFullName(names[i]);
+            }
+        }
+    }
+
+    // 2. Fallback: discover any OpenAI.Codex* MSIX package registered for current user
+    if (bestExe.empty()) {
+        HKEY key{};
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages",
+                0, KEY_READ, &key) == ERROR_SUCCESS) {
+            wchar_t sub[256]{};
+            for (DWORD i = 0;; ++i) {
+                DWORD subLen = ARRAYSIZE(sub);
+                if (RegEnumKeyExW(key, i, sub, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+                if (_wcsnicmp(sub, L"OpenAI.Codex", 12) == 0) considerPackageFullName(sub);
+            }
+            RegCloseKey(key);
+        }
+    }
+    return bestExe;
+}
+
+fs::path findRunningCodexBinary() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return {};
+    PROCESSENTRY32W pe{sizeof(pe)};
+    fs::path found;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"codex.exe") != 0) continue;
+            if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
+                wchar_t buf[1024]{};
+                DWORD sz = ARRAYSIZE(buf);
+                if (QueryFullProcessImageNameW(proc, 0, buf, &sz) && sz > 0) {
+                    std::error_code ec;
+                    fs::path cand(Text(buf, sz));
+                    if (fs::is_regular_file(cand, ec) && !ec) found = std::move(cand);
+                }
+                CloseHandle(proc);
+            }
+            if (!found.empty()) break;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+Text findCodexAppServerCmd() {
+    const ULONGLONG nowTick = GetTickCount64();
+    std::error_code ec;
+    {
+        std::lock_guard lock(gCodexCmdCacheMu);
+        const ULONGLONG ttl = gCodexCachedCmd.empty() ? 30000ULL : 300000ULL;
+        if (gCodexCachedAt && nowTick - gCodexCachedAt < ttl) {
+            if (gCodexCachedExe.empty() || (fs::is_regular_file(gCodexCachedExe, ec) && !ec))
+                return gCodexCachedCmd;
+        }
+    }
+
+    fs::path exePath;
+    Text result;
+
+    // 1. Prefer Codex Desktop MSIX bundled codex.exe (exact same engine & auth stack as Codex Desktop)
+    exePath = findCodexMsixBinary();
+
+    // 2. Running codex.exe process (handles custom/preview/enterprise installations)
+    if (exePath.empty()) exePath = findRunningCodexBinary();
+
+    // 3. npm global @openai/codex native binary
     const Text appData = envDir(L"APPDATA");
-    if (!appData.empty()) {
+    if (exePath.empty() && !appData.empty()) {
         const fs::path npmWin64 = fs::path(appData) / L"npm" / L"node_modules" / L"@openai" / L"codex" /
             L"node_modules" / L"@openai" / L"codex-win32-x64" / L"vendor" / L"x86_64-pc-windows-msvc" / L"bin" / L"codex.exe";
-        if (fs::exists(npmWin64, ec)) result = L"\"" + npmWin64.wstring() + L"\" app-server";
-        if (result.empty()) {
+        if (fs::is_regular_file(npmWin64, ec) && !ec) exePath = npmWin64;
+        if (exePath.empty()) {
             const fs::path npmArm64 = fs::path(appData) / L"npm" / L"node_modules" / L"@openai" / L"codex" /
                 L"node_modules" / L"@openai" / L"codex-win32-arm64" / L"vendor" / L"aarch64-pc-windows-msvc" / L"bin" / L"codex.exe";
-            if (fs::exists(npmArm64, ec)) result = L"\"" + npmArm64.wstring() + L"\" app-server";
+            if (fs::is_regular_file(npmArm64, ec) && !ec) exePath = npmArm64;
         }
     }
-    wchar_t found[MAX_PATH]{};
-    if (result.empty() && SearchPathW(nullptr, L"codex.exe", nullptr, ARRAYSIZE(found), found, nullptr))
-        result = L"\"" + Text(found) + L"\" app-server";
-    if (result.empty()) {
+
+    // 4. Local user binary locations (~/.local/bin, ~/.cargo/bin, WindowsApps App Execution Alias)
+    if (exePath.empty()) {
+        const Text local = envDir(L"LOCALAPPDATA");
+        if (!local.empty()) {
+            const fs::path alias = fs::path(local) / L"Microsoft" / L"WindowsApps" / L"codex.exe";
+            if (fs::is_regular_file(alias, ec) && !ec) exePath = alias;
+        }
+    }
+    if (exePath.empty()) {
         const Text home = userProfileDir();
         if (!home.empty()) {
-            const fs::path cargo = fs::path(home) / L".cargo" / L"bin" / L"codex.exe";
-            if (fs::exists(cargo, ec)) result = L"\"" + cargo.wstring() + L"\" app-server";
+            for (const fs::path& cand : {fs::path(home) / L".local" / L"bin" / L"codex.exe",
+                                         fs::path(home) / L".cargo" / L"bin" / L"codex.exe"}) {
+                if (fs::is_regular_file(cand, ec) && !ec) { exePath = cand; break; }
+            }
         }
     }
-    if (result.empty() && SearchPathW(nullptr, L"codex.cmd", nullptr, ARRAYSIZE(found), found, nullptr))
+
+    // 5. PATH codex.exe or codex.cmd
+    wchar_t found[MAX_PATH]{};
+    if (exePath.empty() && SearchPathW(nullptr, L"codex.exe", nullptr, ARRAYSIZE(found), found, nullptr))
+        exePath = fs::path(found);
+
+    if (!exePath.empty()) {
+        result = L"\"" + exePath.wstring() + L"\" app-server";
+    } else if (SearchPathW(nullptr, L"codex.cmd", nullptr, ARRAYSIZE(found), found, nullptr)) {
+        exePath = fs::path(found);
         result = L"cmd.exe /c \"\"" + Text(found) + L"\" app-server\"";
+    }
+
     {
-        std::lock_guard lock(cacheMu);
-        cachedCmd = result;
-        cachedAt = nowTick;
+        std::lock_guard lock(gCodexCmdCacheMu);
+        gCodexCachedExe = exePath;
+        gCodexCachedCmd = result;
+        gCodexCachedAt = nowTick;
     }
     return result;
+}
+
+// Fast (<0.2 ms) detector for recent Codex Desktop / CLI activity so live limits refresh promptly after prompts.
+time_t latestCodexActivityEpoch() {
+    const Text home = userProfileDir();
+    if (home.empty()) return 0;
+    const fs::path root = fs::path(home) / L".codex";
+    std::error_code ec;
+    if (!fs::is_directory(root, ec) || ec) return 0;
+
+    fs::file_time_type newest{};
+    bool hasAny = false;
+    auto consider = [&](const fs::path& p) {
+        std::error_code fec;
+        if (!fs::is_regular_file(p, fec) || fec) return;
+        const auto mt = fs::last_write_time(p, fec);
+        if (!fec && (!hasAny || mt > newest)) { newest = mt; hasAny = true; }
+    };
+    consider(root / L"state_5.sqlite-wal");
+    consider(root / L"state_5.sqlite");
+    consider(root / L".codex-global-state.sqlite-wal");
+    consider(root / L".codex-global-state.sqlite");
+    consider(root / L"session_index.jsonl");
+    return hasAny ? fileTimeToEpoch(newest) : 0;
 }
 
 bool parseCodexLimitWindow(const JsonObject& rl, const wchar_t* key, int& pctLeft, time_t& resetsAt, int& winMins) {
@@ -444,7 +600,32 @@ bool parseCodexLimitWindow(const JsonObject& rl, const wchar_t* key, int& pctLef
     return true;
 }
 
-AiPlanLive fetchCodexAppServer(std::shared_ptr<std::atomic<bool>> stop) {
+void normalizeCodexWindows(AiPlanLive& out, bool got1, bool got2) {
+    if (got1 && got2 && out.r1WinMins > 0 && out.r2WinMins > 0 && out.r1WinMins > out.r2WinMins) {
+        std::swap(out.p1, out.p2);
+        std::swap(out.r1At, out.r2At);
+        std::swap(out.r1WinMins, out.r2WinMins);
+    } else if (got1 && !got2 && out.r1WinMins >= 4320) {
+        out.p2 = out.p1;
+        out.r2At = out.r1At;
+        out.r2WinMins = out.r1WinMins;
+        out.p1 = -1;
+        out.r1At = 0;
+        out.r1WinMins = 0;
+    }
+}
+
+AiPlanLive fetchCodexAppServer(std::shared_ptr<std::atomic<bool>> stop, bool force = false) {
+    static std::mutex callMu;
+    static ULONGLONG lastCallAt = 0;
+    const ULONGLONG nowTick = GetTickCount64();
+    {
+        std::lock_guard lock(callMu);
+        const ULONGLONG minSpacing = force ? 3000ULL : 15000ULL;
+        if (lastCallAt && nowTick - lastCallAt < minSpacing) return {};
+        lastCallAt = nowTick;
+    }
+
     AiPlanLive out;
     Text cmd = findCodexAppServerCmd();
     if (cmd.empty()) return out;
@@ -459,7 +640,7 @@ AiPlanLive fetchCodexAppServer(std::shared_ptr<std::atomic<bool>> stop) {
             if (outWr) CloseHandle(outWr);
             if (nul) CloseHandle(nul);
             if (pi.hProcess) {
-                if (WaitForSingleObject(pi.hProcess, 450) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 0);
+                if (WaitForSingleObject(pi.hProcess, 700) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 0);
                 CloseHandle(pi.hProcess);
             }
             if (pi.hThread) CloseHandle(pi.hThread);
@@ -478,8 +659,10 @@ AiPlanLive fetchCodexAppServer(std::shared_ptr<std::atomic<bool>> stop) {
     si.hStdOutput = g.outWr;
     si.hStdError = g.nul ? g.nul : g.outWr;
 
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &g.pi))
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &g.pi)) {
+        invalidateCodexCmdCache();
         return out;
+    }
     CloseHandle(g.inRd); g.inRd = nullptr;
     CloseHandle(g.outWr); g.outWr = nullptr;
     if (g.nul) { CloseHandle(g.nul); g.nul = nullptr; }
@@ -494,12 +677,15 @@ AiPlanLive fetchCodexAppServer(std::shared_ptr<std::atomic<bool>> stop) {
 
     std::string buf;
     bool sentRead = false;
-    const ULONGLONG deadline = GetTickCount64() + 8000;
+    const ULONGLONG deadline = GetTickCount64() + 12000;
     while (GetTickCount64() < deadline && (!stop || !stop->load())) {
         DWORD avail = 0;
         if (!PeekNamedPipe(g.outRd, nullptr, 0, nullptr, &avail, nullptr)) break;
         if (avail == 0) {
-            if (WaitForSingleObject(g.pi.hProcess, 25) == WAIT_OBJECT_0) break;
+            if (WaitForSingleObject(g.pi.hProcess, 25) == WAIT_OBJECT_0) {
+                if (PeekNamedPipe(g.outRd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) continue;
+                break;
+            }
             continue;
         }
         char tmp[4096];
@@ -531,9 +717,10 @@ AiPlanLive fetchCodexAppServer(std::shared_ptr<std::atomic<bool>> stop) {
                         gotObj = true;
                     }
                     if (gotObj) {
-                        bool got1 = parseCodexLimitWindow(rl, L"primary", out.p1, out.r1At, out.r1WinMins);
-                        bool got2 = parseCodexLimitWindow(rl, L"secondary", out.p2, out.r2At, out.r2WinMins);
+                        const bool got1 = parseCodexLimitWindow(rl, L"primary", out.p1, out.r1At, out.r1WinMins);
+                        const bool got2 = parseCodexLimitWindow(rl, L"secondary", out.p2, out.r2At, out.r2WinMins);
                         if (got1 || got2) {
+                            normalizeCodexWindows(out, got1, got2);
                             out.planType = getJsonStr(rl, L"planType");
                             out.ready = true;
                             out.hasLimits = true;
@@ -761,6 +948,7 @@ void readLocalCodex(AiPlanLive& out) {
             if (!got1 && !got2) continue;
             out.p1 = p1; out.r1At = r1At; out.r1WinMins = w1;
             out.p2 = p2; out.r2At = r2At; out.r2WinMins = w2;
+            normalizeCodexWindows(out, got1, got2);
             out.planType = getJsonStr(rl, L"plan_type");
             const Text tsW = getJsonStr(root, L"timestamp");
             std::string tsA(tsW.begin(), tsW.end());
@@ -1792,10 +1980,78 @@ void readLocalOpenCode(AiPlanLive& out) {
     }
 }
 
-// ---------- 5B. Local user-supplied JSON feed (%LOCALAPPDATA%\Vetra\ai_usage.json) ----------
+// ---------- 5B. Local user-supplied JSON feed (%LOCALAPPDATA%\Vetra\ai_usage.json) & live startup cache ----------
 fs::path aiFeedPath() {
     const Text local = envDir(L"LOCALAPPDATA");
     return local.empty() ? fs::path{} : (fs::path(local) / L"Vetra" / L"ai_usage.json");
+}
+
+fs::path aiLiveCachePath() {
+    const Text local = envDir(L"LOCALAPPDATA");
+    return local.empty() ? fs::path{} : (fs::path(local) / L"Vetra" / L"ai_live_cache.json");
+}
+
+void saveAiLiveCacheAsync(const AiPlanLive& claude, const AiPlanLive& codex, const AiPlanLive& antigravity) {
+    struct CachedRow {
+        bool valid = false;
+        int p1 = -1, p2 = -1, w1 = 0, w2 = 0;
+        time_t r1At = 0, r2At = 0, updatedAt = 0;
+        Text sourceLabel;
+    };
+    auto pack = [](const AiPlanLive& p) -> CachedRow {
+        CachedRow r;
+        if (p.ready && p.hasLimits && !p.fromFeedFile && (p.p1 >= 0 || p.p2 >= 0)) {
+            r.valid = true;
+            r.p1 = p.p1; r.p2 = p.p2;
+            r.w1 = p.r1WinMins; r.w2 = p.r2WinMins;
+            r.r1At = p.r1At; r.r2At = p.r2At;
+            r.updatedAt = p.updatedAt;
+            r.sourceLabel = p.sourceLabel;
+        }
+        return r;
+    };
+    const std::array<CachedRow, 3> rows{pack(claude), pack(codex), pack(antigravity)};
+    if (!rows[0].valid && !rows[1].valid && !rows[2].valid) return;
+    const fs::path path = aiLiveCachePath();
+    if (path.empty()) return;
+
+    try {
+        postBgTask([path, rows]() {
+            static std::mutex writeMu;
+            std::lock_guard lock(writeMu);
+            ScopedWinRtApartment apt;
+            JsonObject root;
+            const wchar_t* keys[3]{L"claude", L"codex", L"antigravity"};
+            for (int i = 0; i < 3; ++i) {
+                if (!rows[i].valid) continue;
+                JsonObject obj;
+                if (rows[i].p1 >= 0) obj.Insert(L"p1", JsonValue::CreateNumberValue(rows[i].p1));
+                if (rows[i].p2 >= 0) obj.Insert(L"p2", JsonValue::CreateNumberValue(rows[i].p2));
+                if (rows[i].r1At > 0) obj.Insert(L"r1At", JsonValue::CreateNumberValue(static_cast<double>(rows[i].r1At)));
+                if (rows[i].r2At > 0) obj.Insert(L"r2At", JsonValue::CreateNumberValue(static_cast<double>(rows[i].r2At)));
+                if (rows[i].w1 > 0) obj.Insert(L"w1", JsonValue::CreateNumberValue(rows[i].w1));
+                if (rows[i].w2 > 0) obj.Insert(L"w2", JsonValue::CreateNumberValue(rows[i].w2));
+                if (rows[i].updatedAt > 0) obj.Insert(L"updatedAt", JsonValue::CreateNumberValue(static_cast<double>(rows[i].updatedAt)));
+                if (!rows[i].sourceLabel.empty()) obj.Insert(L"source", JsonValue::CreateStringValue(rows[i].sourceLabel));
+                root.Insert(keys[i], obj);
+            }
+            const Text wide(root.Stringify().c_str());
+            const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (utf8Len <= 1) return;
+            std::string json(static_cast<size_t>(utf8Len - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, json.data(), utf8Len, nullptr, nullptr);
+
+            std::error_code ec;
+            fs::create_directories(path.parent_path(), ec);
+            const fs::path tmp = path.wstring() + L".tmp";
+            {
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                if (!out) return;
+                out.write(json.data(), static_cast<std::streamsize>(json.size()));
+            }
+            MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        });
+    } catch (const std::exception&) {}
 }
 
 int parseJsonPct(const JsonObject& obj, const wchar_t* pKey, const wchar_t* fracKey, const wchar_t* remKey) {
@@ -2777,6 +3033,54 @@ void Dock::drawProWidget(View& view, int id, Box b, Palette p, bool preview, boo
     }
 }
 
+void Dock::loadCachedAiLimits() {
+    const fs::path path = aiLiveCachePath();
+    if (path.empty()) return;
+    std::error_code ec;
+    const auto fsz = fs::file_size(path, ec);
+    if (ec || fsz == 0 || fsz > 64 * 1024) return;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return;
+    std::string raw(static_cast<size_t>(fsz), '\0');
+    f.read(raw.data(), static_cast<std::streamsize>(fsz));
+
+    try {
+        JsonObject root{nullptr};
+        if (!JsonObject::TryParse(utf16(raw), root)) return;
+
+        const time_t nowT = std::time(nullptr);
+        auto parseEntry = [&](const wchar_t* key, AiPlanLive& dst, int defW1, int defW2) {
+            JsonObject obj{nullptr};
+            if (!getJsonObject(root, key, obj)) return;
+            const time_t updatedAt = parseJsonTime(obj, L"updatedAt");
+            if (updatedAt <= 0 || nowT - updatedAt > 24 * 3600) return;
+            const double p1 = getJsonNum(obj, L"p1", -1.0);
+            const double p2 = getJsonNum(obj, L"p2", -1.0);
+            if (p1 < 0.0 && p2 < 0.0) return;
+            AiPlanLive plan;
+            if (p1 >= 0.0) plan.p1 = std::clamp(static_cast<int>(std::lround(p1)), 0, 100);
+            if (p2 >= 0.0) plan.p2 = std::clamp(static_cast<int>(std::lround(p2)), 0, 100);
+            plan.r1At = parseJsonTime(obj, L"r1At");
+            plan.r2At = parseJsonTime(obj, L"r2At");
+            const double w1 = getJsonNum(obj, L"w1", static_cast<double>(defW1));
+            const double w2 = getJsonNum(obj, L"w2", static_cast<double>(defW2));
+            plan.r1WinMins = w1 > 0.0 ? static_cast<int>(std::lround(w1)) : defW1;
+            plan.r2WinMins = w2 > 0.0 ? static_cast<int>(std::lround(w2)) : defW2;
+            if (plan.r1At > 0 && plan.r1At <= nowT) { plan.p1 = 100; plan.r1At = 0; }
+            if (plan.r2At > 0 && plan.r2At <= nowT) { plan.p2 = 100; plan.r2At = 0; }
+            plan.updatedAt = updatedAt;
+            plan.sourceLabel = getJsonStr(obj, L"source");
+            plan.ready = true;
+            plan.hasLimits = true;
+            // Leave fromLiveApi = false so startup immediately refreshes all 3 live in parallel!
+            dst = std::move(plan);
+        };
+        parseEntry(L"claude", extra.aiLive[0], 300, 10080);
+        parseEntry(L"codex", extra.aiLive[1], 300, 10080);
+        parseEntry(L"antigravity", extra.antigravityLive, 300, 10080);
+    } catch (...) {}
+}
+
 void Dock::sampleProWidgets(bool forceWeb) {
     const auto stamp = GetTickCount64();
     const auto active = [&](int id) { return page == id || (shown(id) && !isFoldedWidget(id)); };
@@ -2816,6 +3120,7 @@ void Dock::sampleProWidgets(bool forceWeb) {
         if (doDeepScan && aiAny) lastDeepScanAt = stamp;
         const bool scanClaudeDesktop = needClaude;
         const bool scanClaude   = doDeepScan && needClaude;
+        const bool scanCodexAct = needCodex;
         const bool scanCodex    = doDeepScan && needCodex && !(extra.aiLive[1].ready && extra.aiLive[1].fromLiveApi && !extra.aiLive[1].fromFeedFile && !forceWeb);
         const bool scanGemini   = doDeepScan && needGemini && !extra.antigravityLive.ready;
         const bool scanOpenCode = doDeepScan && needOpenCode;
@@ -2824,7 +3129,7 @@ void Dock::sampleProWidgets(bool forceWeb) {
         const auto stop = extra.proStop;
         try {
             extra.proLocalRequest = launchAsync(
-                [needTemp, needCpuPdh, scanClaudeDesktop, scanClaude, scanCodex, scanGemini, scanOpenCode, scanFeed, notify, stop]() {
+                [needTemp, needCpuPdh, scanClaudeDesktop, scanClaude, scanCodexAct, scanCodex, scanGemini, scanOpenCode, scanFeed, notify, stop]() {
                 ScopedWinRtApartment apt;
                 ProLocalSnapshot snap;
                 if (needCpuPdh) sharedPdhCpu().primeAsync();
@@ -2839,12 +3144,55 @@ void Dock::sampleProWidgets(bool forceWeb) {
                     if (snap.ai[0].hasLimits) mergeClaudeTokens(snap.ai[0], tokSnap);
                     else if (tokSnap.ready) snap.ai[0] = std::move(tokSnap);
                 }
+                if (scanCodexAct) snap.codexActivityAt = latestCodexActivityEpoch();
                 if (scanCodex)    readLocalCodex(snap.ai[1]);
                 if (scanGemini)   readLocalGemini(snap.ai[2]);
                 if (scanOpenCode) readLocalOpenCode(snap.ai[7]);
                 if (scanFeed)     readAiFeedFile(snap.ai);
                 if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
                 return snap;
+            });
+        } catch (const std::exception&) {}
+    }
+
+    // Launch Antigravity, Codex, and Claude live refreshes simultaneously in parallel (longest subprocess first
+    // so all 3 overlap maximally and never wait serially behind one another).
+    const bool needAntigravity = forceWeb || triple || active(GeminiUsage) ||
+        (aiLimits && (model.aiLimitFirst == 2 || model.aiLimitSecond == 2));
+    if (needAntigravity && !extra.aiLive[2].fromFeedFile && !extra.antigravityRequest.valid() &&
+        (forceWeb || !extra.antigravityAt || stamp >= extra.antigravityAt)) {
+        extra.antigravityAt = stamp + 45000ULL;
+        const HWND notify = hwnd;
+        auto stop = extra.proStop;
+        try {
+            extra.antigravityRequest = launchSlowAsync([stop, notify]() {
+                ScopedWinRtApartment apt;
+                auto live = fetchAntigravityUsage(*stop);
+                if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+                return live;
+            });
+        } catch (const std::exception&) {}
+    }
+
+    // Official Codex app-server live rate-limit refresh (20s during active Codex use, 45s when idle)
+    const bool needCodexLive = forceWeb || triple || active(ChatGptUsage) ||
+        (aiLimits && (model.aiLimitFirst == 1 || model.aiLimitSecond == 1));
+    if (needCodexLive && !extra.aiLive[1].fromFeedFile && !extra.codexLiveRequest.valid() &&
+        (forceWeb || !extra.codexLiveAt || stamp >= extra.codexLiveAt)) {
+        const bool codexActiveNow = extra.codexActiveUntil && stamp < extra.codexActiveUntil;
+        const ULONGLONG codexInterval = extra.aiLive[1].fromLiveApi
+            ? (codexActiveNow ? 20000ULL : 45000ULL)
+            : 20000ULL;
+        extra.codexLiveAt = stamp + codexInterval;
+        const HWND notify = hwnd;
+        auto stop = extra.proStop;
+        const bool manualForce = forceWeb;
+        try {
+            extra.codexLiveRequest = launchSlowAsync([stop, notify, manualForce]() {
+                ScopedWinRtApartment apt;
+                auto res = fetchCodexAppServer(stop, manualForce);
+                if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
+                return res;
             });
         } catch (const std::exception&) {}
     }
@@ -2868,42 +3216,6 @@ void Dock::sampleProWidgets(bool forceWeb) {
                 auto res = fetchClaudeOAuthUsage(stop, manualForce);
                 if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
                 return res;
-            });
-        } catch (const std::exception&) {}
-    }
-
-    // Official Codex app-server live rate-limit refresh (every 45s when visible, or immediately on refresh)
-    const bool needCodexLive = forceWeb || triple || active(ChatGptUsage) ||
-        (aiLimits && (model.aiLimitFirst == 1 || model.aiLimitSecond == 1));
-    if (needCodexLive && !extra.aiLive[1].fromFeedFile && !extra.codexLiveRequest.valid() &&
-        (forceWeb || !extra.codexLiveAt || stamp >= extra.codexLiveAt)) {
-        extra.codexLiveAt = stamp + 45000ULL;
-        const HWND notify = hwnd;
-        auto stop = extra.proStop;
-        try {
-            extra.codexLiveRequest = launchSlowAsync([stop, notify]() {
-                ScopedWinRtApartment apt;
-                auto res = fetchCodexAppServer(stop);
-                if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
-                return res;
-            });
-        } catch (const std::exception&) {}
-    }
-
-    // Live Antigravity CLI usage refresh (every 45s when visible, or immediately on refresh)
-    const bool needAntigravity = forceWeb || triple || active(GeminiUsage) ||
-        (aiLimits && (model.aiLimitFirst == 2 || model.aiLimitSecond == 2));
-    if (needAntigravity && !extra.aiLive[2].fromFeedFile && !extra.antigravityRequest.valid() &&
-        (forceWeb || !extra.antigravityAt || stamp >= extra.antigravityAt)) {
-        extra.antigravityAt = stamp + 45000ULL;
-        const HWND notify = hwnd;
-        auto stop = extra.proStop;
-        try {
-            extra.antigravityRequest = launchSlowAsync([stop, notify]() {
-                ScopedWinRtApartment apt;
-                auto live = fetchAntigravityUsage(*stop);
-                if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
-                return live;
             });
         } catch (const std::exception&) {}
     }
@@ -2948,6 +3260,7 @@ void Dock::sampleProWidgets(bool forceWeb) {
 
 bool Dock::tickProWidgets(ULONGLONG stamp) {
     bool dirty = false;
+    bool liveUpdated = false;
     if (extra.antigravityRequest.valid() &&
         extra.antigravityRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         AiPlanLive live;
@@ -2956,6 +3269,7 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
             if (!extra.aiLive[2].fromFeedFile) {
                 if (planLiveChanged(extra.antigravityLive, live)) dirty = true;
                 extra.antigravityLive = std::move(live);
+                liveUpdated = true;
             }
         } else {
             // Preserve last known live Antigravity quota on transient CLI timeout and retry sooner.
@@ -2974,6 +3288,7 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
                 if (!extra.aiLive[0].hasLimits || live.updatedAt >= extra.aiLive[0].updatedAt || !extra.aiLive[0].fromLiveApi) {
                     if (planLiveChanged(extra.aiLive[0], live)) dirty = true;
                     extra.aiLive[0] = std::move(live);
+                    liveUpdated = true;
                 }
             } else if (!live.ready && extra.aiLive[0].fromLiveApi) {
                 extra.claudeLiveAt = std::min(extra.claudeLiveAt, stamp + 25000ULL);
@@ -2986,12 +3301,16 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
             if (live.ready && !extra.aiLive[1].fromFeedFile) {
                 if (planLiveChanged(extra.aiLive[1], live)) dirty = true;
                 extra.aiLive[1] = std::move(live);
+                liveUpdated = true;
             } else if (!live.ready) {
                 extra.codexLiveAt = std::min(extra.codexLiveAt, stamp + 20000ULL);
             }
         } catch (const std::exception&) {}
     }
-    bool wakeClaudeLive = false;
+    if (liveUpdated) {
+        saveAiLiveCacheAsync(extra.aiLive[0], extra.aiLive[1], extra.antigravityLive);
+    }
+    bool wakeLive = false;
     if (extra.proLocalRequest.valid() && extra.proLocalRequest.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
             auto snap = extra.proLocalRequest.get();
@@ -3003,7 +3322,18 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
                     extra.claudeActiveUntil = stamp + 300000ULL;
                     if (!extra.aiLive[0].fromFeedFile && snap.claudeActivityAt > extra.aiLive[0].updatedAt) {
                         extra.claudeLiveAt = 0;
-                        wakeClaudeLive = true;
+                        wakeLive = true;
+                    }
+                }
+            }
+            if (snap.codexActivityAt > extra.codexActivityAt) {
+                extra.codexActivityAt = snap.codexActivityAt;
+                const time_t nowT = std::time(nullptr);
+                if (nowT - snap.codexActivityAt <= 300) {
+                    extra.codexActiveUntil = stamp + 300000ULL;
+                    if (!extra.aiLive[1].fromFeedFile && snap.codexActivityAt > extra.aiLive[1].updatedAt) {
+                        extra.codexLiveAt = 0;
+                        wakeLive = true;
                     }
                 }
             }
@@ -3032,12 +3362,12 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
                     // Claude Desktop's 15-minute plan-usage-history.json overwrite it; if the desktop file is newer,
                     // wake an immediate OAuth refresh instead and only fall back if OAuth has been stale >3 minutes.
                     const time_t nowT = std::time(nullptr);
-                    if (extra.aiLive[0].fromLiveApi && extra.aiLive[0].hasLimits) {
-                        const bool oauthFresh = extra.aiLive[0].updatedAt > 0 && (nowT - extra.aiLive[0].updatedAt < 180);
+                    if (extra.aiLive[0].hasLimits) {
+                        const bool oauthFresh = extra.aiLive[0].fromLiveApi && extra.aiLive[0].updatedAt > 0 && (nowT - extra.aiLive[0].updatedAt < 180);
                         if (extra.aiLive[0].updatedAt >= snap.ai[0].updatedAt || oauthFresh) {
                             if (snap.ai[0].updatedAt > extra.aiLive[0].updatedAt) {
                                 extra.claudeLiveAt = 0;
-                                wakeClaudeLive = true;
+                                wakeLive = true;
                             }
                             AiPlanLive merged = extra.aiLive[0];
                             mergeClaudeTokens(merged, snap.ai[0]);
@@ -3069,7 +3399,7 @@ bool Dock::tickProWidgets(ULONGLONG stamp) {
             if (snap.mask & 8u) { extra.dataFast = std::move(snap.dataFast); dirty = true; }
         } catch (const std::exception&) {}
     }
-    if (wakeClaudeLive && !extra.claudeLiveRequest.valid()) {
+    if (wakeLive && (!extra.claudeLiveRequest.valid() || !extra.codexLiveRequest.valid())) {
         sampleProWidgets(false);
     }
     return dirty;

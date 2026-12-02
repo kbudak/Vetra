@@ -797,6 +797,7 @@ bool Dock::initialize() {
         if (!RegisterClassExW(&wc)) return false;
     }
     model.load();
+    loadCachedAiLimits();
     opacityAnim.snap(static_cast<float>(model.opacity));
     boot = model.startup();
     focusTimer.reset(model.focusMinutes);

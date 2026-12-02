@@ -102,7 +102,7 @@ VetraBgPool& bgPool() {
 void initBgPool() {
     auto& p = bgPool();
     p.fast.start(4);
-    p.slow.start(8);
+    p.slow.start(12);
 }
 
 void stopBgPool() {
@@ -1956,6 +1956,9 @@ void Dock::sampleExtras(bool immediate) {
     if (sbKey || page == KeyboardLang) sampleKeyboardLayout();
     if (sbNet && immediate) sampleNetworkFast();
     if ((statusShown(StatusNotifications)) || page == NotificationCenter) refreshNotifications(immediate && page == NotificationCenter);
+    // Kick off AI limits FIRST so Antigravity, Codex, and Claude all start simultaneously
+    // on frame 1 without ever queueing behind weather, market, or radio polls.
+    sampleProWidgets(immediate && proWidget(page));
     if (page == Quick || enabled(QuickToggles) ||
         (sbNet && (immediate || !extra.lastRadioPollAt || stamp - extra.lastRadioPollAt >= 10000))) {
         extra.lastRadioPollAt = stamp;
@@ -1969,7 +1972,6 @@ void Dock::sampleExtras(bool immediate) {
     if (weatherInUse()) requestWeather();
     if (enabled(RecycleBin)) refreshRecycleBin();
     requestMarket();
-    sampleProWidgets(immediate && proWidget(page));
 }
 bool Dock::weatherInUse() const {
     if (weatherWidget(page) || page == DayTimeline) return true;
