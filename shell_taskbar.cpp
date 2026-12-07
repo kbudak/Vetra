@@ -60,8 +60,8 @@ void refitMaximizedWindows(HMONITOR monitor, const RECT& newWork) {
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
 
-        const auto style = GetWindowLongPtrW(w, GWL_STYLE);
-        if ((style & WS_CAPTION) != WS_CAPTION) return TRUE;
+        const auto exStyle = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if (exStyle & WS_EX_TOOLWINDOW) return TRUE;
 
         RECT wr{}, fr{};
         if (!GetWindowRect(w, &wr)) return TRUE;
@@ -78,10 +78,10 @@ void refitMaximizedWindows(HMONITOR monitor, const RECT& newWork) {
         const int th = (c.work.bottom + bottomInset) - ty;
         if (tw <= 100 || th <= 100) return TRUE;
 
-        if (std::abs(wr.left - tx) > 1 || std::abs(wr.top - ty) > 1 ||
-            std::abs((wr.right - wr.left) - tw) > 1 || std::abs((wr.bottom - wr.top) - th) > 1) {
-            // Notify only the maximized app window (never broadcast to Progman/Desktop).
-            SendNotifyMessageW(w, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        if (std::abs(wr.left - tx) > 2 || std::abs(wr.top - ty) > 2 ||
+            std::abs((wr.right - wr.left) - tw) > 2 || std::abs((wr.bottom - wr.top) - th) > 2) {
+            // Resize directly without sending WM_SETTINGCHANGE(SPI_SETWORKAREA), which would
+            // wake Explorer's AppBar/work-area manager and cause endless flicker after monitor changes.
             SetWindowPos(w, nullptr, tx, ty, tw, th,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
@@ -119,7 +119,9 @@ bool barNeedsHide(HWND window, HANDLE owner) {
     if (GetWindowRgnBox(window, &rgnBox) != NULLREGION) return true;
     const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
     if ((style & WS_EX_TRANSPARENT) == 0) return true;
-    if ((style & kNoRedirExStyle) == 0) {
+    const wchar_t* layerProp = isPrimaryShellBar(window) ? PrimaryLayerProperty : SecondaryLayerProperty;
+    const bool ownLayer = GetPropW(window, layerProp) != nullptr;
+    if ((style & kNoRedirExStyle) == 0 && (!(style & WS_EX_LAYERED) || ownLayer)) {
         if ((style & WS_EX_LAYERED) == 0) return true;
         BYTE alpha = 255;
         DWORD flags = 0;
@@ -138,7 +140,7 @@ void hideBarSurface(HWND window, HANDLE owner) {
     RECT rgnBox{};
     if (GetWindowRgnBox(window, &rgnBox) != NULLREGION || !GetPropW(window, PrimaryRgnProperty)) {
         if (HRGN empty = CreateRectRgn(0, 0, 0, 0)) {
-            if (SetWindowRgn(window, empty, TRUE)) SetPropW(window, PrimaryRgnProperty, owner);
+            if (SetWindowRgn(window, empty, FALSE)) SetPropW(window, PrimaryRgnProperty, owner);
             else DeleteObject(empty);
         }
     }
@@ -228,6 +230,65 @@ BOOL CALLBACK restoreBar(HWND window, LPARAM owner) {
     }
     return TRUE;
 }
+struct WorkAreaExpandResult {
+    bool attempted = false;
+    bool rejected = false;
+};
+
+WorkAreaExpandResult expandAllMonitorWorkAreas() {
+    WorkAreaExpandResult result{};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto& res = *reinterpret_cast<WorkAreaExpandResult*>(lp);
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(mon, &info) || IsRectEmpty(&info.rcMonitor)) return TRUE;
+        if (!EqualRect(&info.rcWork, &info.rcMonitor)) {
+            res.attempted = true;
+            RECT full = info.rcMonitor;
+            if (SystemParametersInfoW(SPI_SETWORKAREA, 0, &full, 0)) {
+                MONITORINFO after{sizeof(after)};
+                if (GetMonitorInfoW(mon, &after) && EqualRect(&after.rcWork, &info.rcMonitor)) {
+                    refitMaximizedWindows(mon, info.rcMonitor);
+                } else {
+                    res.rejected = true;
+                }
+            } else {
+                res.rejected = true;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
+void restoreMonitorWorkAreas(UINT targetState) {
+    if (targetState & ABS_AUTOHIDE) return;
+    EnumWindows([](HWND bar, LPARAM) -> BOOL {
+        if (!shellBar(bar)) return TRUE;
+        RECT tr{};
+        if (!GetWindowRect(bar, &tr) || IsRectEmpty(&tr)) return TRUE;
+        const HMONITOR mon = MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
+        if (!mon) return TRUE;
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(mon, &info) || IsRectEmpty(&info.rcMonitor)) return TRUE;
+        RECT work = info.rcMonitor;
+        const int bw = tr.right - tr.left;
+        const int bh = tr.bottom - tr.top;
+        if (bw >= bh) {
+            if (tr.top >= info.rcMonitor.bottom - 140) work.bottom = std::min(work.bottom, tr.top);
+            else if (tr.bottom <= info.rcMonitor.top + 140) work.top = std::max(work.top, tr.bottom);
+        } else {
+            if (tr.left >= info.rcMonitor.right - 160) work.right = std::min(work.right, tr.left);
+            else if (tr.right <= info.rcMonitor.left + 160) work.left = std::max(work.left, tr.right);
+        }
+        if (!EqualRect(&info.rcWork, &work)) {
+            RECT apply = work;
+            if (SystemParametersInfoW(SPI_SETWORKAREA, 0, &apply, 0)) {
+                refitMaximizedWindows(mon, work);
+            }
+        }
+        return TRUE;
+    }, 0);
+}
 }
 
 ShellTaskbar::~ShellTaskbar() { restore(); }
@@ -301,11 +362,65 @@ bool ShellTaskbar::start(bool deferAutohide) {
     return guarded;
 }
 
-void ShellTaskbar::applyAutohide() {
+void ShellTaskbar::applyAutohide(bool expandWorkArea) {
     if (!guarded) return;
-    // SW_HIDE by itself leaves Explorer's maximized-window inset intact.
-    setTaskbarState(originalState | ABS_AUTOHIDE);
+    // Never turn on ABS_AUTOHIDE (Windows & Chromium reserve a 1-2px auto-hide strip at monitor.bottom,
+    // leaving a visible desktop-wallpaper line under every maximized window and waking Explorer on edge hover).
+    // Instead restore non-autohide if left over from an earlier run, hide the bar surface with WS_VISIBLE kept,
+    // and silently expand rcWork to full rcMonitor so maximized windows span 100% edge-to-edge.
+    if (!(originalState & ABS_AUTOHIDE) && (taskbarState() & ABS_AUTOHIDE)) {
+        setTaskbarState(originalState, true);
+    }
     EnumWindows(hideBar, GetCurrentProcessId());
+    resetWorkAreaGuard();
+    if (expandWorkArea) verifyWorkArea(true);
+}
+
+void ShellTaskbar::resetWorkAreaGuard() const {
+    lastWorkExpandAt = 0;
+    workRevertCount = 0;
+    workAreaPaused = false;
+    workPausedUntil = 0;
+    workBackoffMs = 0;
+}
+
+void ShellTaskbar::verifyWorkArea(bool force) const {
+    if (!guarded) return;
+    const ULONGLONG nowTick = GetTickCount64();
+    if (workAreaPaused) {
+        // Timed backoff: retry once Explorer has settled, never a tight fight loop.
+        if (nowTick < workPausedUntil) return;
+        workAreaPaused = false;
+        workRevertCount = 0;
+        lastWorkExpandAt = 0;
+    }
+    if (!force && lastWorkExpandAt && nowTick - lastWorkExpandAt < 2000ULL) return;
+    const auto res = expandAllMonitorWorkAreas();
+    const auto pause = [&] {
+        workBackoffMs = workBackoffMs ? std::min<ULONGLONG>(workBackoffMs * 2, 300000ULL) : 30000ULL;
+        workAreaPaused = true;
+        workPausedUntil = nowTick + workBackoffMs;
+        lastWorkExpandAt = nowTick;
+    };
+    if (!res.attempted) {
+        if (lastWorkExpandAt && nowTick - lastWorkExpandAt >= 15000ULL) {
+            workRevertCount = 0;
+            if (nowTick - lastWorkExpandAt >= 120000ULL) workBackoffMs = 0;
+        }
+        return;
+    }
+    if (res.rejected) { pause(); return; }
+    if (lastWorkExpandAt && nowTick - lastWorkExpandAt < 15000ULL) {
+        if (++workRevertCount >= 2) {
+            // Explorer is actively reverting SPI_SETWORKAREA (e.g. after monitor disconnect).
+            // Back off to prevent any desktop/window flicker loop.
+            pause();
+            return;
+        }
+    } else {
+        workRevertCount = 0;
+    }
+    lastWorkExpandAt = nowTick;
 }
 
 void ShellTaskbar::hide(bool force) const {
@@ -348,6 +463,7 @@ void ShellTaskbar::restore() {
         EnumWindows(restoreBar, 0);
         setTaskbarState(originalState, true);
         EnumWindows(restoreBar, 0);
+        restoreMonitorWorkAreas(originalState);
         SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
     }
     if (cancelWatchdog) {
@@ -375,6 +491,7 @@ void ShellTaskbar::restoreIfOrphaned() {
     EnumWindows(restoreBar, 0);
     setTaskbarState(targetState, true);
     EnumWindows(restoreBar, 0);
+    restoreMonitorWorkAreas(targetState);
     SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
 }
 
@@ -407,6 +524,7 @@ bool ShellTaskbar::runRestoreMode(const wchar_t* command) {
             EnumWindows(restoreBar, owner);
             setTaskbarState(state, true);
             EnumWindows(restoreBar, owner);
+            restoreMonitorWorkAreas(state);
             SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
         }
     }
@@ -429,11 +547,11 @@ void ShellTaskbar::expandWorkArea(HMONITOR monitor, RECT& work) const {
         if (!GetMonitorInfoW(area.monitor, &info)) return TRUE;
         auto& r = *area.work;
         if (bar.right - bar.left >= bar.bottom - bar.top) {
-            if (bar.top == r.bottom && bar.bottom == info.rcMonitor.bottom) r.bottom = bar.bottom;
-            if (bar.bottom == r.top && bar.top == info.rcMonitor.top) r.top = bar.top;
+            if (bar.top <= r.bottom + 4 && bar.bottom >= info.rcMonitor.bottom - 4) r.bottom = info.rcMonitor.bottom;
+            if (bar.bottom >= r.top - 4 && bar.top <= info.rcMonitor.top + 4) r.top = info.rcMonitor.top;
         } else {
-            if (bar.left == r.right && bar.right == info.rcMonitor.right) r.right = bar.right;
-            if (bar.right == r.left && bar.left == info.rcMonitor.left) r.left = bar.left;
+            if (bar.left <= r.right + 4 && bar.right >= info.rcMonitor.right - 4) r.right = info.rcMonitor.right;
+            if (bar.right >= r.left - 4 && bar.left <= info.rcMonitor.left + 4) r.left = info.rcMonitor.left;
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&area));
@@ -448,10 +566,18 @@ void ScreenReservation::release() {
     const HMONITOR mon = monitorHandle;
     monitorHandle = nullptr;
     monitorBounds = appliedWork = stripRect = {};
-    if (!IsRectEmpty(&restore)) {
-        // Restore full monitor work area silently (fWinIni = 0) so Explorer never reflows desktop icons.
-        SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore, 0);
-        refitMaximizedWindows(mon, restore);
+    lastVerifyAt = 0;
+    revertCount = 0;
+    verifyPaused = false;
+    pausedUntil = 0;
+    backoffMs = 0;
+    MONITORINFO info{sizeof(info)};
+    // Never apply a disconnected monitor's stale bounds to SPI_SETWORKAREA (which would corrupt the primary display).
+    if (mon && !IsRectEmpty(&restore) && GetMonitorInfoW(mon, &info) && EqualRect(&info.rcMonitor, &restore)) {
+        if (!EqualRect(&info.rcWork, &restore)) {
+            SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore, 0);
+            refitMaximizedWindows(mon, restore);
+        }
     }
 }
 
@@ -475,7 +601,7 @@ bool ScreenReservation::place(HWND, const RECT& monitor, bool bottom, int thickn
     MONITORINFO info{sizeof(info)};
     const bool hasInfo = GetMonitorInfoW(mon, &info) != FALSE;
     const bool workMismatch = !hasInfo || !EqualRect(&info.rcWork, &newWork);
-    if (!active || mon != monitorHandle || !EqualRect(&appliedWork, &newWork) || workMismatch) {
+    if (!active || mon != monitorHandle || !EqualRect(&appliedWork, &newWork) || (workMismatch && !verifyPaused)) {
         // Use silent SPI_SETWORKAREA (fWinIni = 0, no SPIF_SENDCHANGE) instead of SHAppBarMessage.
         // Maximized windows read the updated rcWork natively, while Explorer's desktop IconLayouts
         // never receives a work-area shrink broadcast and desktop icons stay completely untouched.
@@ -486,6 +612,9 @@ bool ScreenReservation::place(HWND, const RECT& monitor, bool bottom, int thickn
         appliedWork = newWork;
         stripRect = newStrip;
         active = true;
+        lastVerifyAt = GetTickCount64();
+        revertCount = 0;
+        verifyPaused = false;
         refitMaximizedWindows(mon, newWork);
     }
 
@@ -495,8 +624,30 @@ bool ScreenReservation::place(HWND, const RECT& monitor, bool bottom, int thickn
 
 void ScreenReservation::verify() const {
     if (!active || !monitorHandle || IsRectEmpty(&appliedWork)) return;
+    const ULONGLONG nowTick = GetTickCount64();
+    if (verifyPaused) {
+        if (nowTick < pausedUntil) return;
+        verifyPaused = false;
+        revertCount = 0;
+        lastVerifyAt = 0;
+    }
+    if (lastVerifyAt && nowTick - lastVerifyAt < 2000ULL) return;
     MONITORINFO info{sizeof(info)};
-    if (GetMonitorInfoW(monitorHandle, &info) && !EqualRect(&info.rcWork, &appliedWork)) {
+    if (!GetMonitorInfoW(monitorHandle, &info) || !EqualRect(&info.rcMonitor, &monitorBounds)) return;
+    if (!EqualRect(&info.rcWork, &appliedWork)) {
+        if (lastVerifyAt && nowTick - lastVerifyAt < 15000ULL) {
+            if (++revertCount >= 2) {
+                backoffMs = backoffMs ? std::min<ULONGLONG>(backoffMs * 2, 300000ULL) : 30000ULL;
+                verifyPaused = true;
+                pausedUntil = nowTick + backoffMs;
+                lastVerifyAt = nowTick;
+                return;
+            }
+        } else {
+            revertCount = 0;
+            if (lastVerifyAt && nowTick - lastVerifyAt >= 120000ULL) backoffMs = 0;
+        }
+        lastVerifyAt = nowTick;
         RECT apply = appliedWork;
         if (SystemParametersInfoW(SPI_SETWORKAREA, 0, &apply, 0))
             refitMaximizedWindows(monitorHandle, appliedWork);

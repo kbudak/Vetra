@@ -273,14 +273,16 @@ void Dock::paintBarView(View& view, const std::vector<OrderItem>& overflow, cons
     if (!notice.empty() && !panel && view.w > 250) {
         float nAlpha = 1.f;
         if (motionEnabled()) {
-            const float inT = easeOutCubic(static_cast<float>((animNowMs() - noticeAtMs) / 180.0));
+            const float inT = easeOutCubic(static_cast<float>((animNowMs() - noticeAtMs) / 160.0));
             const ULONGLONG left = noticeUntil > GetTickCount64() ? noticeUntil - GetTickCount64() : 0;
             const float outT = left < 300 ? static_cast<float>(left) / 300.f : 1.f;
             nAlpha = std::min(inT, outT);
         }
-        auto b = box(view.w - 246, 12 + (1.f - nAlpha) * 4.f, 229, 40);
-        d.fill(b, 12, tint(p.base, nAlpha));
-        d.outline(b, 12, tint(p.accent, .45f * nAlpha));
+        const float nw = std::min(248.f, view.w - 28.f);
+        auto b = box(view.w - nw - 16.f, 12.f + (1.f - nAlpha) * 4.f, nw, 40.f);
+        d.fill(box(b.left, b.top + 2.f, width(b), height(b)), 12, tint(0x000000, (p.light ? .14f : .34f) * nAlpha));
+        d.fill(b, 12, tint(p.base, .96f * nAlpha));
+        d.outline(b, 12, tint(p.accent, .65f * nAlpha), 1.15f);
         d.text(notice, inset(b, 8), Caption, tint(p.ink, nAlpha), Center);
     }
     if (floatingIdx >= 0) {
@@ -385,17 +387,22 @@ void Dock::paintSheet(const POINT* origin) {
         else if (page >= Countdown && page < WidgetCount) extraPanel(p);
         break;
     }
-    if (!notice.empty() && page != AppMenu && page != Apps && page != Focus && page != Countdown && page != ChromeWindows) {
+    if (!notice.empty()) {
         float nAlpha = 1.f;
         if (motionEnabled()) {
-            const float inT = easeOutCubic(static_cast<float>((animNowMs() - noticeAtMs) / 180.0));
+            const float inT = easeOutCubic(static_cast<float>((animNowMs() - noticeAtMs) / 160.0));
             const ULONGLONG left = noticeUntil > GetTickCount64() ? noticeUntil - GetTickCount64() : 0;
             const float outT = left < 300 ? static_cast<float>(left) / 300.f : 1.f;
             nAlpha = std::min(inT, outT);
         }
-        auto b = box(28, sheet.h - 68 + (1.f - nAlpha) * 6.f, sheet.w - 56, 38);
-        d.fill(b, 10, tint(p.base, nAlpha)); d.outline(b, 10, tint(p.accent, .6f * nAlpha));
-        d.text(notice, inset(b, 6), Body, tint(p.ink, nAlpha), Center);
+        const float marginX = std::min(24.f, std::max(12.f, sheet.w * 0.06f));
+        const float toastH = sheet.h < 180.f ? 32.f : 38.f;
+        const float toastY = std::max(10.f, sheet.h - toastH - (sheet.h < 180.f ? 12.f : 22.f));
+        auto b = box(marginX, toastY + (1.f - nAlpha) * 6.f, std::max(120.f, sheet.w - 2.f * marginX), toastH);
+        d.fill(box(b.left, b.top + 3.f, width(b), height(b)), 11, tint(0x000000, (p.light ? .16f : .42f) * nAlpha));
+        d.fill(b, 11, tint(p.base, .97f * nAlpha));
+        d.outline(b, 11, tint(p.accent, .72f * nAlpha), 1.2f);
+        d.text(notice, inset(b, 6), sheet.h < 180.f ? Caption : Body, tint(p.ink, nAlpha), Center);
     }
     d.end(origin);
     if (page == ChromeWindows) syncWindowPreviewOverlays(origin);
@@ -490,7 +497,8 @@ void Dock::overflowPanel(Palette p) {
             d.icon(ChevronRight, box(sheet.w - 50, y + 10, 16, 16), tint(p.muted));
         } else if (item.kind == OrderKind::Shortcut && item.index >= 0 && static_cast<size_t>(item.index) < model.shortcuts.size()) {
             const auto app = model.shortcuts[item.index];
-            const auto image = static_cast<size_t>(item.index) < appImages.size() ? appImages[item.index] : std::shared_ptr<Gdiplus::Bitmap>{};
+            const auto image = (static_cast<size_t>(item.index) < appImages.size() && appImages[item.index])
+                ? appImages[item.index] : cachedShortcutImage(app.target, app.identity);
             hit(sheet, row, [this, app] { close(); launchShortcut(app); },
                 [this, app, image] { showAppMenu(app, -1, nullptr, image); });
             drawRowBg(row, sheet.hoverAmount());
@@ -1207,7 +1215,8 @@ void Dock::studio(Palette p) {
             if (dragSource == index || dragTarget == index) d.fill(rowBounds, 13, tint(p.ink, .12f));
             d.icon(Grip, box(content + 13, y + 15, 18, 18), tint(p.muted));
             const auto icon = box(content + 41, y + 9, 31, 31);
-            if (appImages[i]) d.image(appImages[i], icon, p.light);
+            const auto scImg = appImages[i] ? appImages[i] : cachedShortcutImage(app.target, app.identity);
+            if (scImg) d.image(scImg, icon, p.light);
             else badge(d, icon, Link, p.ink);
             d.text(app.label, box(content + 82, y + 5, 300, 20), TileLabel, tint(p.ink));
             d.text(app.target, box(content + 82, y + 25, 300, 18), Caption, tint(p.muted));

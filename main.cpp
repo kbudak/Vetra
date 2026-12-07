@@ -6,6 +6,7 @@
 #include <tuple>
 
 static int px(float value) { return static_cast<int>(std::lround(value)); }
+static bool isExclusiveD3DFullscreen();
 static constexpr UINT_PTR AnimationTick = 7;
 
 double animNowMs() {
@@ -110,7 +111,7 @@ void Dock::startAnimTimer() {
         return;
     }
     lastAnimTickMs = nowMs;
-    nextAnimTickMs = lastAnimTickMs + animationPeriodMs;
+    nextAnimTickMs = nowMs + 1.0;
     animTimerActive = true;
     armAnimTimer();
 }
@@ -585,12 +586,27 @@ void Dock::refreshMonitors() {
     if (found != detected.end()) std::iter_swap(detected.begin(), found);
     if (detected.empty() && primary) detected.push_back(primary);
     if (detected.empty()) return;
-    const bool same = detected.size() == monitors.size() && detected.front() == monitors.front() &&
-        std::is_permutation(detected.begin(), detected.end(), monitors.begin());
+    std::vector<RECT> detectedBounds;
+    detectedBounds.reserve(detected.size());
+    for (HMONITOR mon : detected) {
+        MONITORINFO info{sizeof(info)};
+        detectedBounds.push_back(GetMonitorInfoW(mon, &info) ? info.rcMonitor : RECT{});
+    }
+    bool same = detected.size() == monitors.size() && detectedBounds.size() == monitorBoundsCache.size() &&
+        detected.front() == monitors.front();
+    if (same) {
+        for (size_t i = 0; i < detected.size(); ++i) {
+            auto it = std::find(monitors.begin(), monitors.end(), detected[i]);
+            if (it == monitors.end()) { same = false; break; }
+            const size_t idx = static_cast<size_t>(it - monitors.begin());
+            if (!EqualRect(&detectedBounds[i], &monitorBoundsCache[idx])) { same = false; break; }
+        }
+    }
     if (same) return;
 
     reservations.clear();
     if (hwnd) {
+        if (panel && !modal) closeSheet(false);
         dockDragging = dockIconDragPending = dockOrderDragging = barVolumeDrag = false;
         dockOrderSource = {};
         if (GetCapture() == bar.hwnd) ReleaseCapture();
@@ -599,11 +615,20 @@ void Dock::refreshMonitors() {
         destroyMonitorDocks();
     }
     monitors = std::move(detected);
+    monitorBoundsCache = std::move(detectedBounds);
     activeMonitor = monitors.front();
     pointerLeftAt = lastFullscreenScan = 0;
     lastFullscreenFg = nullptr;
     fullscreenActive = false;
     fullscreenFrames.clear();
+}
+
+void Dock::scheduleDisplayChange(bool topology, bool workArea, UINT delayMs) {
+    if (!hwnd) return;
+    lastFullscreenScan = 0;
+    if (topology) pendingDisplayTopology = true;
+    if (workArea) pendingWorkAreaCheck = true;
+    SetTimer(hwnd, DisplayChangeTick, delayMs, nullptr);
 }
 
 void Dock::syncMonitorDocks() {
@@ -629,11 +654,13 @@ void Dock::syncMonitorDocks() {
 void Dock::destroyMonitorDocks() {
     for (auto& entry : otherDocks) {
         if (entry->view.hwnd == hwnd) continue;
+        entry->view.d.release();
         RevokeDragDrop(entry->view.hwnd);
         DestroyWindow(entry->view.hwnd);
     }
     otherDocks.clear();
     if (bar.hwnd && bar.hwnd != hwnd) {
+        bar.d.release();
         RevokeDragDrop(bar.hwnd);
         DestroyWindow(bar.hwnd);
         bar.hwnd = hwnd;
@@ -657,7 +684,7 @@ bool Dock::selectDockWindow(HWND window, bool force) {
     bar.resetMotion();
     bar.d.clipped = false;
     bar.d.layerOpacity = 255;
-    if (hidden) ShowWindow(bar.hwnd, SW_HIDE);
+    if (hidden || force) ShowWindow(bar.hwnd, SW_HIDE);
     else {
         barWaveStrength.snap(0.f);
         paintBarView(bar, folded, &dockOrigin);
@@ -766,13 +793,14 @@ void Dock::scheduleWindowSync() {
 void Dock::completeDeferredStartup() {
     if (startupCompleted || !hwnd) return;
     startupCompleted = true;
-    if (model.hideTaskbar) shellTaskbar.applyAutohide();
+    if (model.hideTaskbar) shellTaskbar.applyAutohide(model.visibility != DockVisibility::Reserved);
     if (model.visibility == DockVisibility::Reserved) {
         for (auto& [mon, res] : reservations) res.verify();
     }
     tray(true);
     sampleExtras(true);
-    SetTimer(hwnd, WarmupTick, 350, nullptr);
+    sheet.d.warmTarget();
+    SetTimer(hwnd, WarmupTick, 150, nullptr);
 }
 
 bool Dock::initialize() {
@@ -810,7 +838,6 @@ bool Dock::initialize() {
     refreshMonitors();
     initBgPool();
     bar.d.warmTarget();
-    sheet.d.warmTarget();
     if (model.hideTaskbar) shellTaskbar.start(true);
     else shellTaskbar.restoreIfOrphaned();
     hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | (model.topmost ? WS_EX_TOPMOST : 0), DockClass, L"Vetra",
@@ -1157,13 +1184,19 @@ bool Dock::layoutMonitorDock(HMONITOR monitor, View& view, RECT& area, RECT& bou
 }
 
 void Dock::position() {
-    if (dockDragging || !bar.hwnd || !activeMonitor) return;
+    if (dockDragging || inPosition || !bar.hwnd || !activeMonitor) return;
+    struct PositionGuard { bool& flag; ~PositionGuard() { flag = false; } } guard{inPosition};
+    inPosition = true;
     pendingPosition = false;
     invalidateDockItems();
-    if (model.hideTaskbar && !nativeBarRevealed && !trayBusy() && !trayCaptureInFlight) shellTaskbar.hide(true);
-    else if (!model.hideTaskbar) shellTaskbar.restore();
+    if (model.hideTaskbar && !nativeBarRevealed && !trayBusy() && !trayCaptureInFlight) {
+        shellTaskbar.hide(false);
+    } else if (!model.hideTaskbar) {
+        shellTaskbar.restore();
+    }
     if (model.visibility != DockVisibility::Reserved) reservations.clear();
     if (!layoutMonitorDock(activeMonitor, bar, work, monitorRect, dockOrigin, folded)) return;
+    lastBarDpi = GetDpiForWindow(bar.hwnd);
     if (activeMonitor != animationMonitor) refreshDisplayTiming();
     syncMonitorDocks();
     for (auto& entry : otherDocks) {
@@ -1177,7 +1210,9 @@ void Dock::position() {
     if (panel) positionSheet();
     updateVisibilityTimer();
     updateVisibility();
-    ShowWindow(bar.hwnd, hidden ? SW_HIDE : SW_SHOWNOACTIVATE);
+    if (hidden) ShowWindow(bar.hwnd, SW_HIDE);
+    else if (model.topmost) SetWindowPos(bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    else ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
 }
 
 void Dock::scrollCatalog(int delta) {
@@ -1300,14 +1335,14 @@ void Dock::positionSheet(bool reopening) {
         const bool compactAnim = page == ContextMenu || page == AppMenu || page == SystemTray || page == ChromeWindows || page == KeyboardLang || page == NotificationCenter || page == NetworkPanel || page == Volume;
         const int slidePx = px((page == Studio ? 14.f : Design::SheetSlidePx) * sheet.scale);
         sheetFrom = {x, model.edge == 0 ? y + slidePx : y - slidePx};
-        sheetFromAlpha = .08f;
+        sheetFromAlpha = .12f;
         if (reopening) {
             RECT current{};
             if (GetWindowRect(panel, &current)) sheetFrom = {current.left, current.top};
             sheetFromAlpha = sheet.d.layerOpacity / 255.f;
         }
         origin = sheetFrom;
-        sheetAnimDurationMs = compactAnim ? 145.f : Design::SheetOpenMs;
+        sheetAnimDurationMs = compactAnim ? 135.f : Design::SheetOpenMs;
         sheet.d.layerOpacity = static_cast<BYTE>(px(255.f * sheetFromAlpha));
     } else if (!transition && moved && sheetMotionMs > 0.0 && motionEnabled()) {
         const float progress = std::clamp(static_cast<float>((animNowMs() - sheetMotionMs) / std::max(1.f, sheetAnimDurationMs)), 0.f, 1.f);
@@ -1359,6 +1394,16 @@ std::optional<POINT> Dock::advanceSheet(double nowMs) {
     return curOrigin;
 }
 
+void Dock::bringWindowToFront(HWND w, bool focus, bool forceTop) {
+    if (!w || !IsWindow(w)) return;
+    AllowSetForegroundWindow(GetCurrentProcessId());
+    const HWND insertAfter = (model.topmost || forceTop) ? HWND_TOPMOST : HWND_TOP;
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (focus ? 0U : SWP_NOACTIVATE);
+    SetWindowPos(w, insertAfter, 0, 0, 0, 0, flags);
+    BringWindowToTop(w);
+    if (focus) SetForegroundWindow(w);
+}
+
 void Dock::open(int id, float x, bool focus) {
     if (const HWND fg = GetForegroundWindow(); fg && IsWindow(fg)) {
         DWORD pid = 0;
@@ -1388,44 +1433,18 @@ void Dock::open(int id, float x, bool focus) {
     typingTool = id == Apps || id == Search || id == Commands;
     toolInput.clear();
     extra.quickSub = QuickSubPanel::Main;
-    if (id == Quick) {
-        quickPage = 0;
-        queryQuickStates();
-        queryBluetoothDevices();
-        queryMedia();
-    }
+    if (id == Quick) quickPage = 0;
     cityPicker = false;
     if (id == Calendar || id == Clock || id == NotificationCenter) selected = month = Date::from(now());
-    if (id == NotificationCenter) refreshNotifications(true);
-    if (id == NetworkPanel) { sampleNetworkFast(); refreshWifi(true, true); queryRadios(); }
-    if (id == Volume) refreshAudioEndpoints();
-    if (id == Git) refreshBranchAsync();
-    if (typingTool) loadApps();
-    if (id == Recent) loadRecentFiles();
-    if (id == RecycleBin) refreshRecycleBin();
-    if (id == Media) queryMedia();
-    if (id == Currency) requestCurrency();
-    if (id == DayTimeline) { requestWeather(); animateWidgets(); }
-    if (id == WhatsApp) { loadApps(); tickProductivity(GetTickCount64()); }
-    if (id == Capture || id == OpenWindows) refreshOpenWindows();
     if (id == KeyboardLang) sampleKeyboardLayout();
-    if (id == MicControl) refreshMicEndpoints();
-    if (id == AiLimits || id == AiLimitsTriple || id == ClaudeUsage || id == ClaudePlanUsage ||
-        id == ChatGptUsage || id == GeminiUsage) {
-        const ULONGLONG nowTick = GetTickCount64();
-        if (!extra.claudeLiveAt || nowTick + 35000ULL >= extra.claudeLiveAt) extra.claudeLiveAt = 0;
-        if (!extra.codexLiveAt || nowTick + 35000ULL >= extra.codexLiveAt) extra.codexLiveAt = 0;
-        if (!extra.antigravityAt || nowTick + 35000ULL >= extra.antigravityAt) extra.antigravityAt = 0;
-        extra.proLocalAt = 0;
-    }
-    if (id == Quick || id == Storage || id == NetworkWidget || id == Volume ||
-        id == Power || id == MicControl || weatherWidget(id) || marketWidget(id) || proWidget(id)) sampleExtras(true);
-    if (id == Temperature) sample();
+    if (id == Recent) loadRecentFiles();
+
     RECT bounds{};
     GetWindowRect(bar.hwnd, &bounds);
     panelDockX = x;
     if (!panel) {
-        panel = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, PanelClass, L"Vetra · Panel",
+        panel = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | (model.topmost ? WS_EX_TOPMOST : 0),
+            PanelClass, L"Vetra · Panel",
             WS_POPUP, bounds.left, bounds.top, 1, 1, hwnd, nullptr, instance, this);
         if (!panel) return;
         sheet.hwnd = panel;
@@ -1439,14 +1458,45 @@ void Dock::open(int id, float x, bool focus) {
     menuHoverVisible = false;
     openingSheet = true;
     positionSheet(reopening);
-    ShowWindow(panel, focus ? SW_SHOW : SW_SHOWNOACTIVATE);
+    bringWindowToFront(panel, focus, false);
     if (page == ChromeWindows) syncWindowPreviewOverlays();
     else clearWindowPreviewOverlays();
-    if (focus) SetForegroundWindow(panel);
     openingSheet = false;
     updateVisibilityTimer();
     updateVisibility();
     paintBar();
+
+    // Trigger page data updates after frame 0 is already presented on screen for instant opening.
+    bool syncDataUpdated = false;
+    if (id == Quick) {
+        queryQuickStates();
+        queryBluetoothDevices();
+        queryMedia();
+    }
+    if (id == NotificationCenter) refreshNotifications(true);
+    if (id == NetworkPanel) { sampleNetworkFast(); refreshWifi(true, true); queryRadios(); syncDataUpdated = true; }
+    if (id == Volume) refreshAudioEndpoints();
+    if (id == Git) refreshBranchAsync();
+    if (typingTool) loadApps();
+    if (id == RecycleBin) refreshRecycleBin();
+    if (id == Media) queryMedia();
+    if (id == Currency) requestCurrency();
+    if (id == DayTimeline) { requestWeather(); animateWidgets(); }
+    if (id == WhatsApp) { loadApps(); tickProductivity(GetTickCount64()); syncDataUpdated = true; }
+    if (id == Capture || id == OpenWindows) { if (refreshOpenWindows()) syncDataUpdated = true; }
+    if (id == MicControl) refreshMicEndpoints();
+    if (id == AiLimits || id == AiLimitsTriple || id == ClaudeUsage || id == ClaudePlanUsage ||
+        id == ChatGptUsage || id == GeminiUsage) {
+        const ULONGLONG nowTick = GetTickCount64();
+        if (!extra.claudeLiveAt || nowTick + 35000ULL >= extra.claudeLiveAt) extra.claudeLiveAt = 0;
+        if (!extra.codexLiveAt || nowTick + 35000ULL >= extra.codexLiveAt) extra.codexLiveAt = 0;
+        if (!extra.antigravityAt || nowTick + 35000ULL >= extra.antigravityAt) extra.antigravityAt = 0;
+        extra.proLocalAt = 0;
+    }
+    if (id == Quick || id == Storage || id == NetworkWidget || id == Volume ||
+        id == Power || id == MicControl || weatherWidget(id) || marketWidget(id) || proWidget(id)) sampleExtras(true);
+    if (id == Temperature) { sample(); syncDataUpdated = true; }
+    if (syncDataUpdated && panel && !sheetClosing) paintSheet();
 }
 void Dock::close() {
     if (!panel) return;
@@ -1510,12 +1560,61 @@ void Dock::report(Text message) {
     notice = std::move(message);
     noticeUntil = GetTickCount64() + 5000;
     noticeAtMs = animNowMs();
+    if (panel && !sheetClosing) {
+        bringWindowToFront(panel, false, true);
+        paintSheet();
+    } else if (isExclusiveD3DFullscreen()) {
+        // Never pop the dock over an exclusive fullscreen game; the notice shows on next reveal.
+        if (!hidden && IsWindowVisible(bar.hwnd)) paintBar();
+    } else {
+        if (hidden || !IsWindowVisible(bar.hwnd)) {
+            hidden = false;
+            pointerLeftAt = 0;
+            if (!motionEnabled()) {
+                dockExposure = 1.f;
+                dockOffset = 0.f;
+                dockVisSpring.snap(1.f);
+                bar.d.layerOpacity = 255;
+                bar.d.clipped = false;
+                paintBar(&dockOrigin);
+                bringWindowToFront(bar.hwnd, false, true);
+            } else {
+                const float travel = Design::DockEdgeTravel * bar.scale;
+                dockVisSpring.snap(0.f);
+                dockVisSpring.response = 0.165f;
+                dockVisSpring.setTarget(1.f, true);
+                dockExposure = 0.f;
+                dockOffset = model.edge == 0 ? travel : -travel;
+                bar.d.layerOpacity = 0;
+                const auto origin = advanceVisibility(0.008f);
+                paintBar(origin ? &*origin : nullptr);
+                bringWindowToFront(bar.hwnd, false, true);
+            }
+        } else {
+            bringWindowToFront(bar.hwnd, false, true);
+            paintBar();
+        }
+        updateVisibilityTimer();
+    }
     if (motionEnabled()) startAnimTimer();
-    if (panel) paintSheet(); else paintBar();
 }
+void Dock::saveSoon() {
+    savePending = true;
+    if (hwnd) SetTimer(hwnd, SaveTick, 1200, nullptr);
+    else flushSave();
+}
+
+void Dock::flushSave() {
+    if (!savePending) return;
+    savePending = false;
+    if (!model.save()) report(L"Ayarlar diske yazılamadı.");
+}
+
 void Dock::changed(bool layout) {
     invalidateDockItems();
     syncMeterTargets();
+    savePending = false;
+    if (hwnd) KillTimer(hwnd, SaveTick);
     if (!model.save()) report(L"Ayarlar diske yazılamadı.");
     if (layout) position();
     else { paintBar(); if (panel) paintSheet(); }
@@ -1567,18 +1666,45 @@ void Dock::sample() {
     if (shown(Git) || page == Git) refreshBranchAsync();
     syncMeterTargets();
 }
+static void revealDockWindow(HWND w, bool topmost) {
+    if (!w) return;
+    if (topmost) {
+        SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        ShowWindow(w, SW_SHOWNOACTIVATE);
+    }
+}
+
 static bool coversMonitor(const RECT& frame, const RECT& monitor) {
     return !IsRectEmpty(&frame) && !IsRectEmpty(&monitor) &&
-        frame.left <= monitor.left + 2 && frame.top <= monitor.top + 2 &&
-        frame.right >= monitor.right - 2 && frame.bottom >= monitor.bottom - 2;
+        frame.left <= monitor.left && frame.top <= monitor.top &&
+        frame.right >= monitor.right && frame.bottom >= monitor.bottom;
 }
 
 static bool fullscreenCandidate(HWND window, RECT& bounds) {
     if (!window || !IsWindowVisible(window) || window == GetShellWindow()) return false;
+    DWORD pid = 0;
+    if (GetWindowThreadProcessId(window, &pid) && pid == GetCurrentProcessId()) return false;
     const auto style = GetWindowLongPtrW(window, GWL_STYLE);
     const auto extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    return !(style & WS_MINIMIZE) && !(extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) &&
-        !((style & WS_MAXIMIZE) && (style & WS_CAPTION) == WS_CAPTION) && GetWindowRect(window, &bounds);
+    if ((style & (WS_MINIMIZE | WS_MAXIMIZE)) || IsZoomed(window)) return false;
+    if (extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) return false;
+    if ((style & WS_CAPTION) == WS_CAPTION && (style & WS_THICKFRAME) != 0) return false;
+    wchar_t cls[48]{};
+    if (GetClassNameW(window, cls, ARRAYSIZE(cls)) > 0) {
+        if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+            wcscmp(cls, L"EdgeUiInputTopWndClass") == 0)
+            return false;
+    }
+    return GetWindowRect(window, &bounds) != FALSE;
+}
+
+static bool isExclusiveD3DFullscreen() {
+    QUERY_USER_NOTIFICATION_STATE state{};
+    return SUCCEEDED(SHQueryUserNotificationState(&state)) && state == QUNS_RUNNING_D3D_FULL_SCREEN;
 }
 
 static RECT fullscreenFrame(HWND window, RECT bounds) {
@@ -1629,7 +1755,7 @@ void Dock::updateOtherDockVisibility(ULONGLONG stamp, const POINT& cursor,
         if (hide) ShowWindow(view.hwnd, SW_HIDE);
         else {
             paintBarView(view, entry->folded, &entry->origin);
-            ShowWindow(view.hwnd, SW_SHOWNOACTIVATE);
+            revealDockWindow(view.hwnd, model.topmost);
         }
     }
 }
@@ -1694,9 +1820,16 @@ void Dock::updateVisibility() {
     }
 
     updateOtherDockVisibility(stamp, cursor, foregroundFrame, normalForegroundCenter);
+    const bool activeBarNotice = !notice.empty() && !panel && stamp < noticeUntil;
     const bool fullscreen = fullscreenOn(monitorRect, foregroundFrame, normalForegroundCenter, fullscreenFrames);
-    if (fullscreen) {
-        if (!fullscreenActive) {
+    const bool strictEdgePeek = fullscreen && !isExclusiveD3DFullscreen() &&
+        (activeBarNotice ||
+         (model.autoHides() && PtInRect(&monitorRect, cursor) &&
+          ((model.edge == 0 ? cursor.y >= monitorRect.bottom - 2 : cursor.y <= monitorRect.top + 1) ||
+           (!hidden && dockEdgeZone(monitorRect, dockOrigin, bar, model.edge, false, cursor)) ||
+           panel != nullptr || modal)));
+    if (fullscreen && !strictEdgePeek) {
+        if (!fullscreenActive || !hidden || IsWindowVisible(bar.hwnd)) {
             fullscreenActive = true;
             hidden = true;
             pointerLeftAt = 0;
@@ -1709,15 +1842,24 @@ void Dock::updateVisibility() {
         }
         return;
     }
-    fullscreenActive = false;
+    fullscreenActive = fullscreen;
     bool hide = false;
-    if (model.autoHides() && !panel && !modal && !dockEditMode && !dockOrderSource && !barVolumeDrag) {
-        const bool pointerInZone = dockEdgeZone(monitorRect, dockOrigin, bar, model.edge, hidden, cursor);
+    if (model.autoHides() && !panel && !modal && !dockEditMode && !dockOrderSource && !barVolumeDrag && !activeBarNotice) {
+        const bool pointerInZone = fullscreen ? strictEdgePeek
+            : dockEdgeZone(monitorRect, dockOrigin, bar, model.edge, hidden, cursor);
         if (pointerInZone) pointerLeftAt = 0;
         else if (!pointerLeftAt) pointerLeftAt = stamp;
         hide = !pointerInZone && (hidden || stamp - pointerLeftAt >= 550);
     } else pointerLeftAt = 0;
-    if (hide == hidden) return;
+    if (hide == hidden && (hidden || IsWindowVisible(bar.hwnd))) {
+        // Re-assert HWND_TOPMOST only if another window moved above the dock
+        if (!hidden && !panel && (activeBarNotice || (model.topmost && model.autoHides() && !pointerLeftAt)) &&
+            IsWindowVisible(bar.hwnd) && GetWindow(bar.hwnd, GW_HWNDPREV) != nullptr) {
+            SetWindowPos(bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        return;
+    }
     hidden = hide;
     if (hidden) close();
 
@@ -1731,24 +1873,26 @@ void Dock::updateVisibility() {
             ShowWindow(bar.hwnd, SW_HIDE);
         } else {
             bar.d.present(&dockOrigin);
-            ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
+            revealDockWindow(bar.hwnd, model.topmost || activeBarNotice);
             paintBar();
         }
         return;
     }
-    dockVisSpring.response = hidden ? 0.145f : 0.195f;
+    dockVisSpring.response = hidden ? 0.125f : 0.165f;
     dockVisSpring.setTarget(hidden ? 0.f : 1.f, true);
     if (!hidden && !IsWindowVisible(bar.hwnd)) {
         const float travel = Design::DockEdgeTravel * bar.scale;
         dockVisSpring.snap(0.f);
-        dockVisSpring.response = 0.195f;
+        dockVisSpring.response = 0.165f;
         dockVisSpring.setTarget(1.f, true);
         dockExposure = 0.f;
         dockOffset = model.edge == 0 ? travel : -travel;
         bar.d.layerOpacity = 0;
         const auto origin = advanceVisibility(0.008f);
         paintBar(origin ? &*origin : nullptr);
-        ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
+        revealDockWindow(bar.hwnd, model.topmost || activeBarNotice);
+    } else if (!hidden && (model.topmost || activeBarNotice)) {
+        SetWindowPos(bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     startAnimTimer();
 }
@@ -2099,15 +2243,23 @@ void Dock::persistLiveOrder() {
     if (newPinOrder.size() == pinnedCount) {
         std::vector<Shortcut> reorderedShortcuts;
         std::vector<std::shared_ptr<Gdiplus::Bitmap>> reorderedImages;
+        std::vector<uint8_t> reorderedAttempts;
+        std::vector<ULONGLONG> reorderedRetry;
         reorderedShortcuts.reserve(pinnedCount);
         reorderedImages.reserve(pinnedCount);
+        reorderedAttempts.reserve(pinnedCount);
+        reorderedRetry.reserve(pinnedCount);
         for (size_t idx : newPinOrder) {
             reorderedShortcuts.push_back(model.shortcuts[idx]);
             reorderedImages.push_back(idx < appImages.size() ? appImages[idx] : std::shared_ptr<Gdiplus::Bitmap>{});
+            reorderedAttempts.push_back(idx < appImageAttempts.size() ? appImageAttempts[idx] : 0);
+            reorderedRetry.push_back(idx < appImageRetryAt.size() ? appImageRetryAt[idx] : 0);
         }
         for (size_t i = 0; i < pinnedCount; ++i) {
             model.shortcuts[i] = std::move(reorderedShortcuts[i]);
             if (i < appImages.size()) appImages[i] = std::move(reorderedImages[i]);
+            if (i < appImageAttempts.size()) appImageAttempts[i] = reorderedAttempts[i];
+            if (i < appImageRetryAt.size()) appImageRetryAt[i] = reorderedRetry[i];
         }
     }
 }
@@ -2207,6 +2359,10 @@ bool Dock::reorderDockItems(OrderItem source, OrderItem target) {
         const Text toKey = appKey(model.shortcuts[target.index]);
         moveEntry(model.shortcuts, static_cast<size_t>(source.index), static_cast<size_t>(target.index));
         moveEntry(appImages, static_cast<size_t>(source.index), static_cast<size_t>(target.index));
+        if (appImageAttempts.size() == model.shortcuts.size())
+            moveEntry(appImageAttempts, static_cast<size_t>(source.index), static_cast<size_t>(target.index));
+        if (appImageRetryAt.size() == model.shortcuts.size())
+            moveEntry(appImageRetryAt, static_cast<size_t>(source.index), static_cast<size_t>(target.index));
         for (int prof = 0; prof < ProfileCount; ++prof) {
             ensureDockOrder(prof);
             auto& slots = model.dockOrder[prof];
@@ -2248,8 +2404,11 @@ bool Dock::reorderDockItems(OrderItem source, OrderItem target) {
 void Dock::tick(bool pollWindows) {
     const auto t = now();
     const auto stamp = GetTickCount64();
-    if (pollWindows) {
-        if (model.hideTaskbar && !nativeBarRevealed && !trayBusy() && !trayCaptureInFlight) shellTaskbar.hide();
+    if (pollWindows && !pendingDisplayTopology) {
+        if (model.hideTaskbar && !nativeBarRevealed && !trayBusy() && !trayCaptureInFlight) {
+            shellTaskbar.hide();
+            if (model.visibility != DockVisibility::Reserved) shellTaskbar.verifyWorkArea();
+        }
         if (model.visibility == DockVisibility::Reserved) {
             for (auto& [mon, res] : reservations) res.verify();
         }
@@ -2339,7 +2498,14 @@ void Dock::tick(bool pollWindows) {
     if (std::abs(statusBarWidth() - prevStatusW) > 0.5f) pendingPosition = true;
     const bool repositionNow = reposition || (pendingPosition && !dockVisSpring.active(0.001f, 0.006f) && !dockDragging && !dockOrderDragging);
     const bool noticeExpired = !notice.empty() && stamp >= noticeUntil;
-    if (noticeExpired) { notice.clear(); noticeAtMs = 0.0; }
+    if (noticeExpired) {
+        notice.clear();
+        noticeAtMs = 0.0;
+        if (!model.topmost && bar.hwnd)
+            SetWindowPos(bar.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!model.topmost && panel)
+            SetWindowPos(panel, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
     else if (!notice.empty() && noticeUntil > stamp && noticeUntil - stamp <= 350 && motionEnabled()) startAnimTimer();
     const bool barDirty = dataChanged || timersChanged || sampled || winState || minuteChanged ||
         (secActive && secondChanged) || noticeExpired;
@@ -2497,12 +2663,25 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (model.hideTaskbar) shellTaskbar.start();
         stopTraySync();
         trayIcons.clear();
+        for (size_t i = 0; i < appImages.size(); ++i) {
+            if (!appImages[i]) {
+                if (i < appImageAttempts.size()) appImageAttempts[i] = 0;
+                if (i < appImageRetryAt.size()) appImageRetryAt[i] = 0;
+            }
+        }
+        requestAppImages();
         if (panel && page == SystemTray && !sheetClosing) refreshSystemTray(true);
         position();
         return 0;
     }
     if (msg == WM_DPICHANGED && w != panel && hwnd) {
-        PostMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0);
+        if (!inPosition) {
+            const UINT newDpi = HIWORD(wp);
+            if (newDpi && newDpi != lastBarDpi) {
+                lastBarDpi = newDpi;
+                scheduleDisplayChange(false, false, 180);
+            }
+        }
         return 0;
     }
     if (w != bar.hwnd && w != panel) {
@@ -2838,7 +3017,7 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (!isBar && opacitySliderDrag) { opacitySliderDrag = false; model.save(); }
+        if (!isBar && opacitySliderDrag) { opacitySliderDrag = false; saveSoon(); }
         if (!isBar) volumeDrag = false;
         if (!isBar && dragSource >= 0) { dragSource = dragTarget = -1; repaint(); }
         return 0;
@@ -3088,6 +3267,7 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (isOwner && wp == WarmupTick) {
             KillTimer(hwnd, WarmupTick);
             prewarmTrayCaches();
+            loadApps();
             if (const auto stop = extra.proStop) {
                 postBgTask([stop] {
                     for (int i = 0; i < 12 && !stop->load(); ++i) Sleep(50);
@@ -3143,6 +3323,31 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (isOwner && wp == TraySyncTick) updateTraySync();
         if (isOwner && wp == 11) finishCapture();
         if (isOwner && wp == TrayUncloakTick) pollDeferredTrayUncloak();
+        if (isOwner && wp == SaveTick) {
+            KillTimer(hwnd, SaveTick);
+            flushSave();
+        }
+        if (isOwner && wp == DisplayChangeTick) {
+            KillTimer(hwnd, DisplayChangeTick);
+            const bool topology = pendingDisplayTopology;
+            const bool checkWorkArea = pendingWorkAreaCheck;
+            pendingDisplayTopology = false;
+            pendingWorkAreaCheck = false;
+            lastFullscreenScan = 0;
+            if (topology) {
+                refreshMonitors();
+                refreshDisplayTiming();
+                shellTaskbar.resetWorkAreaGuard();
+            } else {
+                refreshDisplayTiming();
+            }
+            if (model.hideTaskbar && !nativeBarRevealed && !trayBusy() && !trayCaptureInFlight) {
+                shellTaskbar.hide(false);
+                if (checkWorkArea && model.visibility != DockVisibility::Reserved)
+                    shellTaskbar.verifyWorkArea(true);
+            }
+            position();
+        }
         if (isOwner && wp == AnimationTick && animTimerActive && !animationTimer) animateFrame();
         if (isOwner && wp == 4) {
             if (!dockEditMode) { KillTimer(hwnd, 4); return 0; }
@@ -3160,8 +3365,22 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (isOwner && model.visibility == DockVisibility::Reserved) position();
         return 0;
     case WM_DWMCOMPOSITIONCHANGED:
+        if (isOwner) scheduleDisplayChange(false, false, 250);
+        return 0;
     case WM_DISPLAYCHANGE:
-    case WM_SETTINGCHANGE: if (isOwner) { lastFullscreenScan = 0; refreshMonitors(); refreshDisplayTiming(); position(); } return 0;
+        if (isOwner) scheduleDisplayChange(true, true, 350);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (isOwner) {
+            // lParam is only a reliable string pointer when wParam == 0 (or SPI_SETNONCLIENTMETRICS etc.).
+            const wchar_t* area = (wp == 0 && lp) ? reinterpret_cast<const wchar_t*>(lp) : nullptr;
+            const bool relevant = wp == SPI_SETWORKAREA || wp == SPI_SETCLIENTAREAANIMATION ||
+                (area && (_wcsicmp(area, L"ImmersiveColorSet") == 0 ||
+                          _wcsicmp(area, L"WindowsThemeElement") == 0 ||
+                          _wcsicmp(area, L"UserPreferencesMask") == 0));
+            if (relevant) scheduleDisplayChange(false, false, 250);
+        }
+        return 0;
     case WM_PAINT: { PAINTSTRUCT ps{}; BeginPaint(w, &ps); EndPaint(w, &ps); return 0; }
     case TrayMessage:
         if (lp == WM_RBUTTONUP) menu();
@@ -3187,6 +3406,9 @@ LRESULT Dock::message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             stopWindowHook();
             KillTimer(hwnd, WindowSyncTick);
             KillTimer(hwnd, WarmupTick);
+            KillTimer(hwnd, DisplayChangeTick);
+            KillTimer(hwnd, SaveTick);
+            if (savePending) flushSave();
             stopTraySync(true); KillTimer(hwnd, TraySyncTick); KillTimer(hwnd, TrayUncloakTick); closeSheet(); shellTaskbar.restore(); KillTimer(hwnd, 8); tray(false); KillTimer(hwnd, 1); KillTimer(hwnd, 3); KillTimer(hwnd, 4); releaseAudioEndpoint(); PostQuitMessage(0);
         }
         return 0;
@@ -3228,7 +3450,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
             if (wcsstr(command, L"--studio")) dock.open(Studio);
             MSG msg{};
             while (dock.nextMessage(msg) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-        } else { MessageBoxW(nullptr, L"Vetra başlatılamadı.", L"Vetra", MB_ICONERROR); result = 1; }
+        } else { MessageBoxW(nullptr, L"Vetra başlatılamadı.", L"Vetra", MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND); result = 1; }
     }
     Draw::shutdown();
     if (SUCCEEDED(apartment)) OleUninitialize();

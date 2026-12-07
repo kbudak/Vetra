@@ -49,7 +49,12 @@ bool Dock::updateTimers(ULONGLONG stamp) {
         ++model.timelineFocus[local.wHour];
         extra.usageDirty = true;
     }
-    if (focusFinished || countdownFinished) MessageBeep(MB_ICONASTERISK);
+    if (focusFinished || countdownFinished) {
+        MessageBeep(MB_ICONASTERISK);
+        report(focusFinished
+            ? (focusBreak ? L"Mola süresi doldu." : L"Odak oturumu tamamlandı.")
+            : L"Geri sayım tamamlandı.");
+    }
     return focusChanged || countdownChanged;
 }
 

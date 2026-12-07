@@ -322,7 +322,8 @@ void Dock::widgetCard(View& view, int id, Box b, Palette p, bool preview) {
                 panelDockX = b.left + x + 16;
             const float hot = !preview && !editing ? view.hoverAmount() : 0;
             const auto glyph = appGlyph(x, hot);
-            if (appImages[i]) d.image(appImages[i], glyph, p.light);
+            const auto pinImg = appImages[i] ? appImages[i] : cachedShortcutImage(app.target, app.identity);
+            if (pinImg) d.image(pinImg, glyph, p.light);
             else {
                 d.icon(app.target.find(L"://") != Text::npos ? Globe : Link, inset(glyph, 6), tint(p.ink));
             }
@@ -915,7 +916,8 @@ void Dock::drawAppSlot(View& view, OrderItem item, Box slot, Palette p, float dr
             pinnedWindowRevision = dockRevision;
         }
         const auto [target, active] = pinnedWindows[i];
-        const auto image = i < appImages.size() ? appImages[i] : std::shared_ptr<Gdiplus::Bitmap>{};
+        const auto image = (i < appImages.size() && appImages[i])
+            ? appImages[i] : cachedShortcutImage(app.target, app.identity);
         hit(view, slot, [this, i, item, target, editing, mid] {
             if (editing) return;
             if (target && IsWindow(target)) activateAppDock(item, target, mid);

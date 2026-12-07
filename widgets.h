@@ -57,6 +57,8 @@ struct TrayItem {
 };
 std::unique_ptr<Gdiplus::Bitmap> normalizeAppIcon(Gdiplus::Bitmap& src);
 std::unique_ptr<Gdiplus::Bitmap> highResIconForPath(const wchar_t* path);
+std::shared_ptr<Gdiplus::Bitmap> cachedShortcutImage(const Text& target, const Text& identity = {});
+std::shared_ptr<Gdiplus::Bitmap> appImageForShortcut(const Text& target, const Text& identity = {});
 
 struct TrayMenuItem {
     Text label;

@@ -12,6 +12,7 @@
 #include <dwmapi.h>
 #include <shobjidl.h>
 #include <shlobj.h>
+#include <commoncontrols.h>
 #include <wrl/client.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -427,8 +428,9 @@ static std::unique_ptr<Gdiplus::Bitmap> bitmapFromHBitmap(HBITMAP hBmp) {
     ReleaseDC(nullptr, hdc);
     if (!got) return nullptr;
 
-    bool hasAlpha = false, needsPremul = false;
+    bool hasAlpha = false, needsPremul = false, anyNonZero = false;
     for (DWORD px : pixels) {
+        if (px != 0) anyNonZero = true;
         const BYTE a = static_cast<BYTE>(px >> 24);
         if (a != 0) {
             hasAlpha = true;
@@ -438,6 +440,7 @@ static std::unique_ptr<Gdiplus::Bitmap> bitmapFromHBitmap(HBITMAP hBmp) {
             if (r > a || g > a || b > a) { needsPremul = true; break; }
         }
     }
+    if (!anyNonZero) return nullptr;
 
     auto bmp = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppPARGB);
     Gdiplus::BitmapData data{};
@@ -526,23 +529,129 @@ static std::unique_ptr<Gdiplus::Bitmap> bitmapFromHIcon(HICON hIcon) {
     return result;
 }
 
-static std::unique_ptr<Gdiplus::Bitmap> highResBitmapForPath(const wchar_t* path) {
+static Text lowerCacheKey(const Text& s);
+std::shared_ptr<Gdiplus::Bitmap> iconFromLocation(const Text& iconPath, int iconIndex);
+
+static std::unique_ptr<Gdiplus::Bitmap> extractBinaryIconHD(const wchar_t* path) {
     if (!path || !*path) return nullptr;
-    ComPtr<IShellItemImageFactory> factory;
-    if (SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&factory))) && factory) {
-        HBITMAP hBmp = nullptr;
-        if (SUCCEEDED(factory->GetImage(SIZE{128, 128}, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp)) && hBmp) {
-            auto bmp = bitmapFromHBitmap(hBmp);
-            DeleteObject(hBmp);
+    const Text low = lowerCacheKey(path);
+    const bool isBin = low.ends_with(L".exe") || low.ends_with(L".dll") ||
+        low.ends_with(L".ico") || low.ends_with(L".cpl") || low.ends_with(L".scr");
+    if (!isBin) return nullptr;
+    const DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return nullptr;
+
+    // COM-free HD resource extraction: works identically in STA and MTA and succeeds on explorer.exe
+    // even when IShellItemImageFactory::GetImage returns E_FAIL on worker threads.
+    for (int sz : {128, 64, 48}) {
+        HICON hIcon = nullptr;
+        UINT iconId = 0;
+        const UINT got = PrivateExtractIconsW(path, 0, sz, sz, &hIcon, &iconId, 1, 0);
+        if (got > 0 && got != 0xFFFFFFFFu && hIcon) {
+            auto bmp = bitmapFromHIcon(hIcon);
+            DestroyIcon(hIcon);
             if (bmp) return bmp;
         }
     }
+    HICON hLarge = nullptr, hSmall = nullptr;
+    if (ExtractIconExW(path, 0, &hLarge, &hSmall, 1) > 0 && (hLarge || hSmall)) {
+        auto bmp = bitmapFromHIcon(hLarge ? hLarge : hSmall);
+        if (hLarge) DestroyIcon(hLarge);
+        if (hSmall) DestroyIcon(hSmall);
+        if (bmp) return bmp;
+    }
+    return nullptr;
+}
+
+static std::unique_ptr<Gdiplus::Bitmap> extractShellImageListIcon(const wchar_t* path) {
+    if (!path || !*path) return nullptr;
+    SHFILEINFOW sfi{};
+    if (!SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) return nullptr;
+    for (int listId : {SHIL_JUMBO, SHIL_EXTRALARGE}) {
+        ComPtr<IImageList> imgList;
+        if (SUCCEEDED(SHGetImageList(listId, IID_PPV_ARGS(&imgList))) && imgList) {
+            HICON hIcon = nullptr;
+            if (SUCCEEDED(imgList->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &hIcon)) && hIcon) {
+                auto bmp = bitmapFromHIcon(hIcon);
+                DestroyIcon(hIcon);
+                if (bmp) return bmp;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static std::unique_ptr<Gdiplus::Bitmap> highResBitmapForPath(const wchar_t* path) {
+    if (!path || !*path) return nullptr;
+
+    // Expand optional %ENV% tokens (e.g. %SystemRoot%\explorer.exe)
+    Text expanded;
+    if (wcschr(path, L'%')) {
+        wchar_t buf[1024]{};
+        const DWORD n = ExpandEnvironmentStringsW(path, buf, ARRAYSIZE(buf));
+        if (n > 0 && n < ARRAYSIZE(buf)) {
+            expanded = buf;
+            path = expanded.c_str();
+        }
+    }
+
+    // 1. High-res IShellItemImageFactory (handles shell:AppsFolder\..., UWP/MSIX, folders, .lnk, and .exe)
+    ComPtr<IShellItemImageFactory> factory;
+    if (SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&factory))) && factory) {
+        constexpr SIIGBF kFlags[] = {
+            static_cast<SIIGBF>(SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK),
+            SIIGBF_BIGGERSIZEOK
+        };
+        for (const SIIGBF flags : kFlags) {
+            HBITMAP hBmp = nullptr;
+            if (SUCCEEDED(factory->GetImage(SIZE{128, 128}, flags, &hBmp)) && hBmp) {
+                auto bmp = bitmapFromHBitmap(hBmp);
+                DeleteObject(hBmp);
+                if (bmp) return bmp;
+            }
+        }
+    }
+
+    // 2. Direct COM-free 128px PE resource extraction (guaranteed for explorer.exe and Win32 .exe/.ico)
+    if (auto bmp = extractBinaryIconHD(path)) return bmp;
+
+    // 3. System Jumbo / ExtraLarge Shell Image List (works for folders, .lnk, and file types)
+    if (auto bmp = extractShellImageListIcon(path)) return bmp;
+
+    // 4. Classic SHGetFileInfoW large icon fallback
     SHFILEINFOW info{};
     if (SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON) && info.hIcon) {
         auto bmp = bitmapFromHIcon(info.hIcon);
         DestroyIcon(info.hIcon);
-        return bmp;
+        if (bmp) return bmp;
     }
+
+    // 5. .lnk shortcut fallback: resolve icon location or target executable directly
+    if (lowerCacheKey(path).ends_with(L".lnk")) {
+        ComPtr<IShellLinkW> link;
+        ComPtr<IPersistFile> pf;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+            SUCCEEDED(link.As(&pf)) && SUCCEEDED(pf->Load(path, STGM_READ))) {
+            wchar_t iconLoc[MAX_PATH]{};
+            int iconIdx = 0;
+            if (SUCCEEDED(link->GetIconLocation(iconLoc, ARRAYSIZE(iconLoc), &iconIdx)) && iconLoc[0]) {
+                wchar_t expLoc[1024]{};
+                const DWORD en = ExpandEnvironmentStringsW(iconLoc, expLoc, ARRAYSIZE(expLoc));
+                const Text loc = (en > 0 && en < ARRAYSIZE(expLoc)) ? Text(expLoc) : Text(iconLoc);
+                if (auto shared = iconFromLocation(loc, iconIdx)) {
+                    return normalizeAppIcon(*shared);
+                }
+            }
+            wchar_t targetPath[MAX_PATH]{};
+            if (SUCCEEDED(link->GetPath(targetPath, ARRAYSIZE(targetPath), nullptr, SLGP_RAWPATH)) && targetPath[0]) {
+                wchar_t expTarget[1024]{};
+                const DWORD en = ExpandEnvironmentStringsW(targetPath, expTarget, ARRAYSIZE(expTarget));
+                const wchar_t* resolved = (en > 0 && en < ARRAYSIZE(expTarget)) ? expTarget : targetPath;
+                if (auto bmp = extractBinaryIconHD(resolved)) return bmp;
+            }
+        }
+    }
+
     return nullptr;
 }
 
@@ -2477,8 +2586,7 @@ void Dock::setDisplayTopology(UINT32 topoFlag) {
     const LONG res = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | topoFlag);
     if (res == ERROR_SUCCESS) {
         queryQuickStates();
-        refreshMonitors();
-        position();
+        scheduleDisplayChange(true, true, 350);
         const wchar_t* label = topoFlag == SDC_TOPOLOGY_INTERNAL ? L"Yalnızca bilgisayar ekranı seçildi."
             : topoFlag == SDC_TOPOLOGY_CLONE ? L"Ekranlar yinelendi."
             : topoFlag == SDC_TOPOLOGY_EXTEND ? L"Ekranlar uzatıldı."
@@ -2806,49 +2914,158 @@ Text Dock::tempText(bool preview) const {
     if (extra.forecast) return num(extra.forecast->current) + L"°";
     return preview ? L"22°" : L"—°";
 }
+static Text resolveBareExePath(const Text& name) {
+    if (name.empty() || name.find_first_of(L"\\/:") != Text::npos) return {};
+    wchar_t path[1024]{};
+    const DWORD length = SearchPathW(nullptr, name.c_str(), nullptr, ARRAYSIZE(path), path, nullptr);
+    if (length && length < ARRAYSIZE(path)) return Text(path, length);
+    wchar_t dir[MAX_PATH]{};
+    if (const UINT n = GetWindowsDirectoryW(dir, ARRAYSIZE(dir)); n && n < ARRAYSIZE(dir)) {
+        const Text cand = Text(dir, n) + L"\\" + name;
+        const DWORD attr = GetFileAttributesW(cand.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return cand;
+    }
+    if (const UINT n = GetSystemDirectoryW(dir, ARRAYSIZE(dir)); n && n < ARRAYSIZE(dir)) {
+        const Text cand = Text(dir, n) + L"\\" + name;
+        const DWORD attr = GetFileAttributesW(cand.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return cand;
+    }
+    return {};
+}
+
+std::shared_ptr<Gdiplus::Bitmap> cachedShortcutImage(const Text& target, const Text& identity) {
+    if (auto cached = lookupCachedAppImage(target)) return cached;
+    if (!identity.empty()) {
+        if (auto cached = lookupCachedAppImage(identity)) return cached;
+    }
+    return {};
+}
+
 std::shared_ptr<Gdiplus::Bitmap> appImage(const Text& name) {
     if (name.empty() || name.find(L"://") != Text::npos || name.starts_with(L"\\\\")) return {};
     if (auto cached = lookupCachedAppImage(name)) return cached;
-    wchar_t path[1024]{};
-    const DWORD length = name.find_first_of(L"\\/:") == Text::npos ?
-        SearchPathW(nullptr, name.c_str(), nullptr, ARRAYSIZE(path), path, nullptr) : 0;
-    std::shared_ptr<Gdiplus::Bitmap> bmp = highResBitmapForPath(length && length < ARRAYSIZE(path) ? path : name.c_str());
-    if (bmp) storeCachedAppImage(name, bmp);
+    const Text resolved = resolveBareExePath(name);
+    if (!resolved.empty()) {
+        if (auto cached = lookupCachedAppImage(resolved)) {
+            storeCachedAppImage(name, cached);
+            return cached;
+        }
+    }
+    std::shared_ptr<Gdiplus::Bitmap> bmp = highResBitmapForPath(!resolved.empty() ? resolved.c_str() : name.c_str());
+    if (bmp) {
+        storeCachedAppImage(name, bmp);
+        if (!resolved.empty()) storeCachedAppImage(resolved, bmp);
+    }
     return bmp;
 }
+
+std::shared_ptr<Gdiplus::Bitmap> appImageForShortcut(const Text& target, const Text& identity) {
+    if (auto cached = cachedShortcutImage(target, identity)) return cached;
+    auto bmp = appImage(target);
+    if (!bmp && !identity.empty() &&
+        CompareStringOrdinal(target.c_str(), -1, identity.c_str(), -1, TRUE) != CSTR_EQUAL) {
+        bmp = appImage(identity);
+    }
+    if (bmp) {
+        storeCachedAppImage(target, bmp);
+        if (!identity.empty()) storeCachedAppImage(identity, bmp);
+    }
+    return bmp;
+}
+
 void Dock::refreshAppImages() {
+    std::vector<std::pair<Text, std::shared_ptr<Gdiplus::Bitmap>>> prevLoaded;
+    prevLoaded.reserve(appImages.size());
+    for (size_t i = 0; i < appImages.size() && i < model.shortcuts.size(); ++i) {
+        if (appImages[i]) prevLoaded.emplace_back(model.shortcuts[i].target, appImages[i]);
+    }
+
     appImages.assign(model.shortcuts.size(), {});
-    appImageChecked.assign(model.shortcuts.size(), false);
+    appImageAttempts.assign(model.shortcuts.size(), 0);
+    appImageRetryAt.assign(model.shortcuts.size(), 0);
     for (size_t i = 0; i < model.shortcuts.size(); ++i) {
         auto& shortcut = model.shortcuts[i];
         if (shortcut.identity.empty() && shortcut.target.ends_with(L".exe") &&
             shortcut.target.find_first_of(L"\\/:") == Text::npos) {
-            wchar_t path[1024]{};
-            const DWORD length = SearchPathW(nullptr, shortcut.target.c_str(), nullptr, ARRAYSIZE(path), path, nullptr);
-            if (length && length < ARRAYSIZE(path)) shortcut.identity = path;
+            if (const Text resolved = resolveBareExePath(shortcut.target); !resolved.empty())
+                shortcut.identity = resolved;
         }
-        appImages[i] = lookupCachedAppImage(shortcut.target);
-        if (appImages[i]) appImageChecked[i] = true;
+        appImages[i] = cachedShortcutImage(shortcut.target, shortcut.identity);
+        if (!appImages[i]) {
+            for (const auto& [k, bmp] : prevLoaded) {
+                if (CompareStringOrdinal(k.c_str(), -1, shortcut.target.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                    appImages[i] = bmp;
+                    break;
+                }
+            }
+        }
     }
     requestAppImages();
 }
+
 void Dock::requestAppImages() {
     if (!hwnd || appImagesRequest.valid()) return;
-    if (appImageChecked.size() != model.shortcuts.size()) appImageChecked.resize(model.shortcuts.size(), false);
-    std::vector<Text> missing;
+    const size_t n = model.shortcuts.size();
+    if (appImages.size() != n) appImages.resize(n);
+    if (appImageAttempts.size() != n) appImageAttempts.resize(n, 0);
+    if (appImageRetryAt.size() != n) appImageRetryAt.resize(n, 0);
+
+    const ULONGLONG nowTick = GetTickCount64();
+    struct AppIconJob { Text target; Text identity; };
+    std::vector<AppIconJob> missing;
     std::vector<size_t> missingIdx;
-    for (size_t i = 0; i < model.shortcuts.size(); ++i) {
-        if ((i < appImages.size() && appImages[i]) || appImageChecked[i]) continue;
-        const auto& target = model.shortcuts[i].target;
-        if (target.empty() || target.find(L"://") != Text::npos || target.starts_with(L"\\\\")) {
-            appImageChecked[i] = true;
+    bool uiBackfilled = false;
+
+    for (size_t i = 0; i < n; ++i) {
+        if (appImages[i]) continue;
+        const auto& sc = model.shortcuts[i];
+        if (sc.target.empty() || sc.target.find(L"://") != Text::npos || sc.target.starts_with(L"\\\\")) {
+            appImageAttempts[i] = 255;
+            appImageRetryAt[i] = 0;
             continue;
         }
-        missing.push_back(target);
+        if (auto cached = cachedShortcutImage(sc.target, sc.identity)) {
+            appImages[i] = std::move(cached);
+            appImageAttempts[i] = 0;
+            appImageRetryAt[i] = 0;
+            uiBackfilled = true;
+            continue;
+        }
+        if (appImageAttempts[i] >= 5) continue;
+        if (appImageRetryAt[i] && nowTick < appImageRetryAt[i]) continue;
+
+        // If a Shell/UWP handler failed twice on background worker threads, try once on the
+        // pumping UI STA thread (exact same apartment that showAppMenu uses).
+        if (appImageAttempts[i] == 2) {
+            if (auto bmp = appImageForShortcut(sc.target, sc.identity)) {
+                appImages[i] = std::move(bmp);
+                appImageAttempts[i] = 0;
+                appImageRetryAt[i] = 0;
+                uiBackfilled = true;
+                continue;
+            }
+            appImageAttempts[i] = 3;
+            appImageRetryAt[i] = nowTick + 4000ULL;
+            continue;
+        }
+        missing.push_back({sc.target, sc.identity});
         missingIdx.push_back(i);
     }
+
+    if (uiBackfilled) {
+        if (anyDockVisible()) paintBar();
+        if (panel && (page == Studio || page == Apps || page == Search || page == Commands || page == Overflow))
+            paintSheet();
+    }
     if (missing.empty()) return;
-    for (const size_t i : missingIdx) appImageChecked[i] = true;
+
+    static constexpr ULONGLONG kRetryBackoffMs[] = {1000ULL, 2000ULL, 4000ULL, 8000ULL, 15000ULL};
+    for (const size_t i : missingIdx) {
+        const uint8_t att = appImageAttempts[i];
+        appImageAttempts[i] = static_cast<uint8_t>(std::min<int>(att + 1, 5));
+        appImageRetryAt[i] = nowTick + kRetryBackoffMs[std::min<size_t>(att, std::size(kRetryBackoffMs) - 1)];
+    }
+
     const HWND notify = hwnd;
     const auto stop = extra.proStop;
     try {
@@ -2857,30 +3074,54 @@ void Dock::requestAppImages() {
             std::vector<IndexedBitmap> loaded;
             loaded.reserve(missing.size());
             try {
-                for (const auto& target : missing) {
+                for (const auto& job : missing) {
                     if (stop && stop->load()) break;
-                    if (auto bmp = appImage(target)) loaded.push_back({target, std::move(bmp)});
+                    if (auto bmp = appImageForShortcut(job.target, job.identity))
+                        loaded.push_back({job.target, std::move(bmp)});
                 }
             } catch (const std::exception&) {}
             if (SUCCEEDED(apartment)) CoUninitialize();
             if (notify && (!stop || !stop->load())) PostMessageW(notify, AsyncWake, 0, 0);
             return loaded;
         });
-    } catch (const std::exception&) {}
+    } catch (const std::exception&) {
+        for (const size_t i : missingIdx) {
+            if (!appImages[i] && appImageAttempts[i] > 0) --appImageAttempts[i];
+            appImageRetryAt[i] = nowTick + 1000ULL;
+        }
+    }
 }
+
 void Dock::pollAppImages() {
-    if (!appImagesRequest.valid() ||
-        appImagesRequest.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    if (!appImagesRequest.valid()) {
+        const ULONGLONG nowTick = GetTickCount64();
+        const size_t n = std::min({model.shortcuts.size(), appImages.size(), appImageAttempts.size(), appImageRetryAt.size()});
+        for (size_t i = 0; i < n; ++i) {
+            if (!appImages[i] && appImageAttempts[i] < 5 && appImageRetryAt[i] > 0 && nowTick >= appImageRetryAt[i]) {
+                requestAppImages();
+                break;
+            }
+        }
+        return;
+    }
+    if (appImagesRequest.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
         return;
     bool updated = false;
     try {
         auto loaded = appImagesRequest.get();
-        if (appImages.size() != model.shortcuts.size()) appImages.resize(model.shortcuts.size());
+        const size_t n = model.shortcuts.size();
+        if (appImages.size() != n) appImages.resize(n);
+        if (appImageAttempts.size() != n) appImageAttempts.resize(n, 0);
+        if (appImageRetryAt.size() != n) appImageRetryAt.resize(n, 0);
         for (auto& item : loaded) {
-            for (size_t i = 0; i < model.shortcuts.size(); ++i) {
-                if (CompareStringOrdinal(model.shortcuts[i].target.c_str(), -1, item.key.c_str(), -1, TRUE) == CSTR_EQUAL &&
-                    !appImages[i] && item.bitmap) {
+            for (size_t i = 0; i < n; ++i) {
+                const bool matchTarget = CompareStringOrdinal(model.shortcuts[i].target.c_str(), -1, item.key.c_str(), -1, TRUE) == CSTR_EQUAL;
+                const bool matchId = !model.shortcuts[i].identity.empty() &&
+                    CompareStringOrdinal(model.shortcuts[i].identity.c_str(), -1, item.key.c_str(), -1, TRUE) == CSTR_EQUAL;
+                if ((matchTarget || matchId) && !appImages[i] && item.bitmap) {
                     appImages[i] = item.bitmap;
+                    appImageAttempts[i] = 0;
+                    appImageRetryAt[i] = 0;
                     updated = true;
                 }
             }
@@ -3093,6 +3334,15 @@ bool Dock::tickExtras(ULONGLONG stamp, const SYSTEMTIME& local) {
                     [id](const OpenWindow& item) { return item.iconRequestId == id; });
                 if (win != extra.windows.end() && icon) {
                     win->icon = std::move(icon);
+                    const int pin = pinnedIndex(win->app);
+                    if (pin >= 0 && static_cast<size_t>(pin) < appImages.size() && !appImages[pin]) {
+                        appImages[pin] = win->icon;
+                        if (static_cast<size_t>(pin) < appImageAttempts.size()) appImageAttempts[pin] = 0;
+                        if (static_cast<size_t>(pin) < appImageRetryAt.size()) appImageRetryAt[pin] = 0;
+                        storeCachedAppImage(model.shortcuts[pin].target, win->icon);
+                        if (!model.shortcuts[pin].identity.empty())
+                            storeCachedAppImage(model.shortcuts[pin].identity, win->icon);
+                    }
                     dirty = true;
                 }
             }

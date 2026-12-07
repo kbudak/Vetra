@@ -22,6 +22,8 @@ inline constexpr UINT_PTR InstalledAppsTick = 15;
 inline constexpr UINT_PTR WindowSyncTick = 16;
 inline constexpr UINT_PTR WarmupTick = 17;
 inline constexpr UINT_PTR TrayUncloakTick = 18;
+inline constexpr UINT_PTR DisplayChangeTick = 19;
+inline constexpr UINT_PTR SaveTick = 20;
 
 double animNowMs();
 void releaseAudioEndpoint();
@@ -193,6 +195,13 @@ public:
     HWINEVENTHOOK windowHook{};
     bool windowSyncScheduled = false;
     bool pendingPosition = false;
+    bool pendingDisplayTopology = false;
+    bool pendingWorkAreaCheck = false;
+    bool inPosition = false;
+    bool savePending = false;
+    void saveSoon();
+    void flushSave();
+    UINT lastBarDpi = 0;
     bool startupCompleted = false;
     bool trayWarmupDone = false;
     int quickPage = 0, positionedQuickPage = 0;
@@ -239,6 +248,7 @@ public:
     std::vector<std::pair<Box, int>> orderRows;
     Date selected = Date::from(now()), month = selected;
     std::vector<HMONITOR> monitors;
+    std::vector<RECT> monitorBoundsCache;
     struct MonitorDock {
         HMONITOR monitor{};
         View view;
@@ -261,7 +271,8 @@ public:
         std::shared_ptr<Gdiplus::Bitmap> bitmap;
     };
     std::vector<std::shared_ptr<Gdiplus::Bitmap>> appImages;
-    std::vector<bool> appImageChecked;
+    std::vector<uint8_t> appImageAttempts;
+    std::vector<ULONGLONG> appImageRetryAt;
     std::future<std::vector<IndexedBitmap>> appImagesRequest;
     std::vector<Shortcut> installedApps, recentFiles;
     std::vector<std::shared_ptr<Gdiplus::Bitmap>> installedImages;
@@ -352,6 +363,7 @@ public:
     void tray(bool add);
     void menu();
     void refreshMonitors();
+    void scheduleDisplayChange(bool topology, bool workArea, UINT delayMs);
     void syncMonitorDocks();
     void destroyMonitorDocks();
     bool selectDockWindow(HWND window, bool force = false);
@@ -416,6 +428,7 @@ public:
     void setOpacityFromX(float localX, bool save);
     void open(int id, float x = -1, bool focus = true);
     void close();
+    void bringWindowToFront(HWND w, bool focus = false, bool forceTop = false);
     void sample();
     void tick(bool pollWindows = true);
     void sampleExtras(bool immediate = false);

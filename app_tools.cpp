@@ -816,7 +816,13 @@ void Dock::showAppMenu(Shortcut app, float x, HWND window, std::shared_ptr<Gdipl
     }
     if (!contextWindow && !contextWindows.empty()) contextWindow = contextWindows.front();
 
-    contextIcon = icon ? std::move(icon) : appImage(contextApp.target);
+    contextIcon = icon ? std::move(icon) : appImageForShortcut(contextApp.target, contextApp.identity);
+    if (contextIcon && ctxPin >= 0 && static_cast<size_t>(ctxPin) < appImages.size() && !appImages[ctxPin]) {
+        appImages[ctxPin] = contextIcon;
+        if (static_cast<size_t>(ctxPin) < appImageAttempts.size()) appImageAttempts[ctxPin] = 0;
+        if (static_cast<size_t>(ctxPin) < appImageRetryAt.size()) appImageRetryAt[ctxPin] = 0;
+        if (anyDockVisible()) paintBar();
+    }
     contextJumpList = {};
     contextJumpLoading = false;
 
@@ -983,12 +989,6 @@ void Dock::launchShortcut(const Shortcut& app) {
     AllowSetForegroundWindow(ASFW_ANY);
 
     const Shortcut launched = app;
-    auto& recent = model.recentApps;
-    std::erase_if(recent, [&](const Shortcut& entry) { return same(appKey(entry), appKey(launched)); });
-    recent.insert(recent.begin(), launched);
-    if (recent.size() > 12) recent.resize(12);
-    model.save();
-
     const HWND notify = hwnd;
     const auto stop = extra.proStop;
     const Text target = app.target;
@@ -1042,9 +1042,19 @@ void Dock::launchShortcut(const Shortcut& app) {
         if (SUCCEEDED(comHr)) CoUninitialize();
         if (!ok && notify && (!stop || !stop->load())) PostMessageW(notify, LaunchFailedMsg, 0, 0);
     });
+
+    auto& recent = model.recentApps;
+    std::erase_if(recent, [&](const Shortcut& entry) { return same(appKey(entry), appKey(launched)); });
+    recent.insert(recent.begin(), launched);
+    if (recent.size() > 12) recent.resize(12);
+    saveSoon();
 }
 
 void Dock::loadRecentFiles() {
+    static ULONGLONG lastRecentScanAt = 0;
+    const ULONGLONG nowTick = GetTickCount64();
+    if (!recentFiles.empty() && lastRecentScanAt && nowTick - lastRecentScanAt < 5000ULL) return;
+    lastRecentScanAt = nowTick;
     recentFiles.clear();
     PWSTR path{};
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Recent, KF_FLAG_DEFAULT, nullptr, &path))) return;
@@ -1386,8 +1396,10 @@ void Dock::appPanel(Palette p) {
         button(sheet, p, box(29, 175, 175, 40), L"Kutuyu aç", [this] { close(); launch(L"shell:RecycleBinFolder"); }, true, Body);
         if (recycleItems != 0) button(sheet, p, box(215, 175, 190, 40), L"Kutuyu boşalt…", [this] {
             modal = true;
+            bringWindowToFront(panel, true, true);
             SHEmptyRecycleBinW(panel, nullptr, 0);
             modal = false;
+            if (panel) bringWindowToFront(panel, true, false);
             refreshRecycleBin();
             paintBar();
             paintSheet();

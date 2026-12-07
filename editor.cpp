@@ -199,6 +199,8 @@ struct ModalState {
         if (!err.empty()) {
             error = err;
             resizeToFit();
+            SetWindowPos(view.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            MessageBeep(MB_ICONWARNING);
             paint();
             return;
         }
@@ -345,10 +347,10 @@ static LRESULT CALLBACK modalProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             s->lastHoverMs = nowMs;
             bool active = false;
             if (s->openAnimMs > 0.0) {
-                const float t = std::clamp(static_cast<float>((nowMs - s->openAnimMs) / 155.0), 0.f, 1.f);
+                const float t = std::clamp(static_cast<float>((nowMs - s->openAnimMs) / 145.0), 0.f, 1.f);
                 const float posE = easeOutQuint(t);
-                const float alphaE = easeOutCubic(std::min(1.f, t * 1.4f));
-                s->view.d.layerOpacity = static_cast<BYTE>(std::lround(255.f * (0.08f + 0.92f * alphaE)));
+                const float alphaE = easeOutCubic(std::min(1.f, t * 1.45f));
+                s->view.d.layerOpacity = static_cast<BYTE>(std::lround(255.f * (0.12f + 0.88f * alphaE)));
                 const POINT pos{
                     static_cast<int>(std::lround(s->openFrom.x + (s->openDest.x - s->openFrom.x) * posE)),
                     static_cast<int>(std::lround(s->openFrom.y + (s->openDest.y - s->openFrom.y) * posE))
@@ -389,7 +391,10 @@ static LRESULT CALLBACK modalProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 break;
             }
         }
-        SetCursor(LoadCursorW(nullptr, overText ? IDC_IBEAM : hitIdx >= 0 ? IDC_HAND : IDC_ARROW));
+        static const HCURSOR curIBeam = LoadCursorW(nullptr, IDC_IBEAM);
+        static const HCURSOR curHand = LoadCursorW(nullptr, IDC_HAND);
+        static const HCURSOR curArrow = LoadCursorW(nullptr, IDC_ARROW);
+        SetCursor(overText ? curIBeam : hitIdx >= 0 ? curHand : curArrow);
         if (s->view.hover != hitIdx) {
             s->view.hover = hitIdx;
             if (s->dock.motionEnabled()) {
@@ -574,7 +579,7 @@ int Dock::edit(const Text& title, std::vector<Field>& fields, bool remove, const
 
     HWND owner = panel ? panel : hwnd;
     modal = true;
-    HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | (model.topmost ? WS_EX_TOPMOST : 0),
+    HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         EditorClass, title.c_str(), WS_POPUP, x, y, pw, ph, owner, nullptr, instance, &state);
     if (!w) {
         modal = false;
@@ -585,19 +590,21 @@ int Dock::edit(const Text& title, std::vector<Field>& fields, bool remove, const
     state.selectField(state.firstTextField(), true);
     state.openDest = {x, y};
     if (motionEnabled()) {
-        const int slide = static_cast<int>(std::lround(10.f * state.view.scale));
+        const int slide = static_cast<int>(std::lround(9.f * state.view.scale));
         state.openFrom = {x, y + slide};
-        state.view.d.layerOpacity = 20;
+        state.view.d.layerOpacity = 30;
         state.openAnimMs = animNowMs();
         state.lastHoverMs = state.openAnimMs;
-        SetWindowPos(w, nullptr, state.openFrom.x, state.openFrom.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(w, HWND_TOPMOST, state.openFrom.x, state.openFrom.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
     state.paint();
     EnableWindow(owner, FALSE);
-    ShowWindow(w, SW_SHOW);
+    AllowSetForegroundWindow(GetCurrentProcessId());
+    SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(w);
     SetForegroundWindow(w);
     SetTimer(w, 1, 530, nullptr);
-    if (state.openAnimMs > 0.0) SetTimer(w, 2, animIntervalMs, nullptr);
+    if (state.openAnimMs > 0.0) SetTimer(w, 2, std::max<UINT>(1, animIntervalMs), nullptr);
 
     MSG msg{};
     while (!state.done && nextMessage(msg) > 0) {
@@ -610,7 +617,7 @@ int Dock::edit(const Text& title, std::vector<Field>& fields, bool remove, const
     EnableWindow(owner, TRUE);
     state.view.d.release();
     DestroyWindow(w);
-    if (panel) SetForegroundWindow(panel);
+    if (panel) bringWindowToFront(panel, true, false);
     modal = false;
     if (state.result == 1) fields = std::move(state.fields);
     return state.result;
